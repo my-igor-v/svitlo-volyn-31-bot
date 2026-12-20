@@ -22,8 +22,11 @@ REMINDER_MINUTES = 15
 RECENT_PUBLICATION_MINUTES = 30
 MORNING_REPOST_HOUR = 7
 MORNING_REPOST_END_HOUR = 8
+# Окремі інтервали службових сповіщень (не свіжості даних).
+MONITOR_ALERT_SECONDS = 15 * 60
 LAPKA_ALERT_SECONDS = 10 * 60
-LAPKA_REPEAT_SECONDS = 60 * 60
+LAPKA_REPEAT_SECONDS = 3 * 60 * 60
+LAPKA_RECOVERY_RETRY_SECONDS = 60 * 60
 
 MONTHS = [
     "січня", "лютого", "березня",
@@ -1052,7 +1055,7 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
 
     duration = elapsed(previous["since"])
     last_alert = elapsed(previous.get("last_alert_at"))
-    if duration < age_limit or (last_alert is not None and last_alert < 60 * 60):
+    if duration < MONITOR_ALERT_SECONDS or (last_alert is not None and last_alert < 60 * 60):
         return False
 
     message = (
@@ -1107,7 +1110,7 @@ def lapka_watchdog(state, now, error, persist):
             state[key] = previous
             persist()
         last_attempt = elapsed(previous.get("last_recovery_attempt_at"))
-        if last_attempt is not None and last_attempt < LAPKA_REPEAT_SECONDS:
+        if last_attempt is not None and last_attempt < LAPKA_RECOVERY_RETRY_SECONDS:
             print("Лапка | Відновлено; службове повідомлення очікує повторної спроби")
             return False
 
