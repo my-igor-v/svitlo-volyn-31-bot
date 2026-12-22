@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Test house search
+      - name: Test queue lookup
         env:
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
         run: |
@@ -29,9 +29,10 @@ jobs:
 
           params = urlencode({
               "streetId": "6ae06369fffe6111eb1e6c1e",
+              "house": "15",
           })
 
-          url = "https://api.lapka.help/v1/address/houses?" + params
+          url = "https://api.lapka.help/v1/address/queues?" + params
 
           request = Request(
               url,
