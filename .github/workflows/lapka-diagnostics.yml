@@ -1,0 +1,151 @@
+name: Lapka API Diagnostics
+
+on:
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  inspect-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Inspect Lapka API without publishing
+        env:
+          LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
+        run: |
+          python -u - <<'PY'
+          import json
+          import os
+          import re
+          from time import perf_counter
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+          BASE = "https://api.lapka.help"
+          KEY = os.environ.get("LAPKA_API_KEY", "").strip()
+          if not KEY:
+              raise SystemExit("Відсутній секрет LAPKA_API_KEY")
+
+          # Не передаємо ключ на інші сервери при перенаправленні.
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          def request(path):
+              print(f"\n=== GET {path} ===")
+              req = Request(
+                  BASE + path,
+                  headers={"X-API-Key": KEY, "Accept": "application/json"},
+                  method="GET"
+              )
+              start = perf_counter()
+              try:
+                  with opener.open(req, timeout=20) as response:
+                      print("HTTP:", response.status)
+                      print("Час відповіді:", round(perf_counter() - start, 3), "сек")
+                      for name, value in response.headers.items():
+                          # Лише діагностичні заголовки; не друкуємо авторизацію.
+                          low = name.lower()
+                          if low in ("date", "age", "cache-control", "etag", "retry-after") or "ratelimit" in low or "rate-limit" in low:
+                              print(f"{name}: {value}")
+                      data = json.load(response)
+                      if not isinstance(data, dict):
+                          print("Тип відповіді:", type(data).__name__)
+                          return None
+                      print("Поля відповіді:", ", ".join(sorted(data)))
+                      return data
+              except HTTPError as error:
+                  print("HTTP:", error.code)
+                  if error.headers.get("Retry-After"):
+                      print("Retry-After:", error.headers["Retry-After"])
+                  return None
+              except (URLError, TimeoutError, ValueError, OSError) as error:
+                  print("Помилка запиту:", type(error).__name__)
+                  return None
+
+          region = request("/v1/regions/lutsk")
+          found = set()
+          if region is not None:
+              print("\n=== Регіон ===")
+              for field in ("name", "appSlug", "slug", "areaSlug", "todayDateIso",
+                            "updatedAt", "dataSource", "mode", "status",
+                            "emergencyScope", "defaultOperatorKey"):
+                  print(f"{field}: {region.get(field)}")
+
+              operators = region.get("operators")
+              if not isinstance(operators, list):
+                  print("У відповіді немає масиву operators")
+              else:
+                  print("Кількість операторів:", len(operators))
+                  for op in operators:
+                      if not isinstance(op, dict):
+                          continue
+                      print("\n=== Оператор ===")
+                      for field in ("name", "key", "code", "type", "hasEmergency", "updatedAt"):
+                          print(f"{field}: {op.get(field)}")
+                      print("Поля оператора:", ", ".join(sorted(op)))
+                      queues = op.get("queues")
+                      if not isinstance(queues, list):
+                          print("У відповіді немає масиву queues")
+                          continue
+                      print("Групи:", ", ".join(str(q.get("id")) for q in queues if isinstance(q, dict)))
+                      for q in queues:
+                          if not isinstance(q, dict) or q.get("id") not in ("3.1", "5.1"):
+                              continue
+                          found.add(q["id"])
+                          print("\nГрупа:", q["id"])
+                          print("Поля групи:", ", ".join(sorted(q)))
+                          for field in ("todaySlots", "todayIntervals", "todayOffMinutes",
+                                        "tomorrowSlots", "tomorrowIntervals", "tomorrowOffMinutes"):
+                              print(f"{field}: {json.dumps(q.get(field), ensure_ascii=False)}")
+
+          account = request("/v1/me")
+          if account is not None:
+              print("\n=== Ліміти та використання ===")
+
+              # /v1/me не має детальної схеми в OpenAPI. Друкуємо лише
+              # числові показники квот, не профіль, ключі чи інші секрети.
+              printed = set()
+              def show_quota(obj, path=()):
+                  if isinstance(obj, dict):
+                      for key, value in obj.items():
+                          show_quota(value, (*path, key))
+                      return
+                  if not path or any(
+                      part in ("keys", "apiKeys", "webhooks", "tokens", "credentials")
+                      for part in path
+                  ):
+                      return
+                  label = ".".join(path)
+                  normalized = re.sub(r"[^a-z0-9]", "", label.lower())
+                  quota_related = any(
+                      part in normalized for part in
+                      ("quota", "limit", "remaining", "usage", "used", "request", "daily", "minute", "reqday", "reqmin")
+                  )
+                  numeric = type(obj) in (int, float) or (
+                      isinstance(obj, str) and re.fullmatch(r"[0-9]{1,12}", obj)
+                  )
+                  if quota_related and numeric:
+                      print(f"{label}: {obj}")
+                      printed.add(label)
+
+              show_quota(account)
+              if not printed:
+                  print("Числові показники квоти не знайдені. Перевір їх у кабінеті.")
+
+          if found == {"3.1", "5.1"}:
+              print("\nДіагностика: обидві групи знайдені в регіональній відповіді.")
+          else:
+              raise SystemExit("\nДіагностика: не вдалося підтвердити обидві групи.")
+          if account is None:
+              raise SystemExit("Діагностика: запит залишку квоти не підтверджено.")
+          PY
