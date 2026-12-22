@@ -1,4 +1,4 @@
-name: Svitlo Volyn 3.1
+name: Svitlo Volyn
 on:
   workflow_dispatch:
     inputs:
