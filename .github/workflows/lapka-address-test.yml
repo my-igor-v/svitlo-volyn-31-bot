@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Test settlement search
+      - name: Test street search
         env:
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
         run: |
@@ -28,11 +28,11 @@ jobs:
               raise SystemExit("API-ключ відсутній")
 
           params = urlencode({
-              "region": "lutsk",
-              "q": "Волод"
+              "katottg": "UA07020010010041660",
+              "q": "Ковел"
           })
 
-          url = "https://api.lapka.help/v1/address/settlements?" + params
+          url = "https://api.lapka.help/v1/address/streets?" + params
 
           request = Request(
               url,
