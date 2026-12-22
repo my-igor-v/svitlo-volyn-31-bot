@@ -29,7 +29,7 @@ jobs:
 
           params = urlencode({
               "streetId": "6ae06369fffe6111eb1e6c1e",
-              "house": "15",
+              "house": "140",
           })
 
           url = "https://api.lapka.help/v1/address/queues?" + params
