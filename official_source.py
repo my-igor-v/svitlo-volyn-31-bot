@@ -9,6 +9,18 @@ OFFICIAL_URL = (
     "my-igor-v/volyn-energy-monitor/"
     "main/archive/health.json"
 )
+DEFAULT_GROUP = "3.1"
+SUPPORTED_GROUPS = (DEFAULT_GROUP, "5.1")
+
+
+def official_url(group):
+    if group not in SUPPORTED_GROUPS:
+        raise ValueError("Невідома група")
+    if group == DEFAULT_GROUP:
+        return OFFICIAL_URL
+    return OFFICIAL_URL.replace("/archive/health.json", f"/archive/groups/{group}/health.json")
+
+
 MAX_AGE_SECONDS = 10 * 60
 CLOCK_SKEW_SECONDS = 30
 
@@ -29,8 +41,8 @@ def age_seconds(value, now):
     return max(0, age)
 
 
-def normalize_schedule(item, date, now):
-    if not isinstance(item, dict) or item.get("date") != date or item.get("queue") != "3.1":
+def normalize_schedule(item, date, now, group=DEFAULT_GROUP):
+    if not isinstance(item, dict) or item.get("date") != date or item.get("queue") != group:
         raise ValueError("Некоректна дата або група")
     slots = item.get("slots")
     if not isinstance(slots, list) or len(slots) != 48:
@@ -52,7 +64,9 @@ def normalize_schedule(item, date, now):
     }
 
 
-def parse_health(payload, now):
+def parse_health(payload, now, group=DEFAULT_GROUP):
+    if group not in SUPPORTED_GROUPS:
+        raise ValueError("Невідома група")
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise ValueError("Некоректна версія health.json")
     days = payload.get("days")
@@ -81,7 +95,7 @@ def parse_health(payload, now):
                 # Якщо історія не підтверджена, не дозволяємо резервну заміну.
                 previous = True
             if status == "verified":
-                official[date] = normalize_schedule(item.get("schedule"), date, now)
+                official[date] = normalize_schedule(item.get("schedule"), date, now, group)
                 previous = True
             statuses[date] = {
                 "status": status,
@@ -94,10 +108,10 @@ def parse_health(payload, now):
     return official, statuses, heartbeat_age
 
 
-def get_official_monitor(now=None):
+def get_official_monitor(now=None, group=DEFAULT_GROUP):
     now = now or datetime.now(KYIV)
     response = requests.get(
-        OFFICIAL_URL,
+        official_url(group),
         params={"t": int(now.timestamp())},
         headers={"Accept": "application/json", "Cache-Control": "no-cache"},
         timeout=15,
@@ -105,11 +119,11 @@ def get_official_monitor(now=None):
     )
     if response.status_code != 200:
         raise RuntimeError(f"Монітор GitHub HTTP {response.status_code}")
-    return parse_health(response.json(), now)
+    return parse_health(response.json(), now, group)
 
 
-def get_official_schedules(now=None):
-    schedules, _, _ = get_official_monitor(now)
+def get_official_schedules(now=None, group=DEFAULT_GROUP):
+    schedules, _, _ = get_official_monitor(now, group)
     return schedules
 
 

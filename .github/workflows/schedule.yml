@@ -9,6 +9,7 @@ on:
         default: normal
         options:
           - normal
+          - check
           - today
           - tomorrow
           - both
@@ -22,6 +23,15 @@ on:
           - test-viber-reminder
           - test-dual
           - test-viber-dual
+      group:
+        description: 'Група (auto — звичайний запуск усіх увімкнених груп)'
+        type: choice
+        required: false
+        default: auto
+        options:
+          - auto
+          - '3.1'
+          - '5.1'
 permissions:
   contents: write
 concurrency:
@@ -30,7 +40,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Один runner і два незалежні кроки. Кожна група має попередній
+    # ліміт 5 хв, спільний ліміт враховує підготовку та збереження стану.
+    timeout-minutes: 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,8 +53,11 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install dependencies
+        id: dependencies
         run: pip install -r requirements.txt
-      - name: Check electricity schedules
+      - name: Check electricity schedules | 3.1
+        if: ${{ inputs.group != '5.1' }}
+        timeout-minutes: 5
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
@@ -54,17 +69,43 @@ jobs:
           IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
           MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
+          VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
+          VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
+          GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
-        run: python bot.py --mode "$RUN_MODE"
+        run: python -u bot.py --group 3.1 --mode "$RUN_MODE"
+      - name: Check electricity schedules | 5.1
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
+        timeout-minutes: 5
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
+          VIBER_CHANNEL_TOKEN: ${{ secrets.VIBER_CHANNEL_TOKEN }}
+          VIBER_SENDER_ID: ${{ secrets.VIBER_SENDER_ID }}
+          TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
+          VIBER_TEST_SENDER_ID: ${{ secrets.VIBER_TEST_SENDER_ID }}
+          IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
+          MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
+          VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
+          VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
+          GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
+          RUN_MODE: ${{ inputs.mode || 'normal' }}
+        run: python -u bot.py --group 5.1 --mode "$RUN_MODE"
       - name: Save publication history
-        if: ${{ always() && !startsWith(inputs.mode, 'test-') }}
+        if: ${{ always() && !startsWith(inputs.mode, 'test-') && inputs.mode != 'check' && steps.dependencies.outcome == 'success' }}
         run: |
-          if [ -f state.json ]; then
+          for file in state.json state_5_1.json; do
+            if [ -f "$file" ]; then
+              git add "$file"
+            fi
+          done
+          if ! git diff --cached --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add state.json
-            if ! git diff --cached --quiet; then
-              git commit -m "Update publication history"
-              git push
-            fi
+            git commit -m "Update publication history"
+            git push
           fi

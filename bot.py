@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
+DEFAULT_GROUP = "3.1"
+SUPPORTED_GROUPS = (DEFAULT_GROUP, "5.1")
 API_URL = "https://api.lapka.help/v1/regions/lutsk/queues/3.1"
 OFFICIAL_SCHEDULE_URL = (
     "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/"
@@ -41,27 +43,37 @@ WEEKDAYS = [
 ]
 
 
-def load_state():
-    if STATE_FILE.exists():
+def group_state_file(group):
+    if group not in SUPPORTED_GROUPS:
+        raise ValueError("Невідома група")
+    return STATE_FILE if group == DEFAULT_GROUP else Path("state_5_1.json")
+
+
+def load_state(path=None):
+    path = STATE_FILE if path is None else path
+    if path.exists():
         return json.loads(
-            STATE_FILE.read_text(encoding="utf-8")
+            path.read_text(encoding="utf-8")
         )
 
     return {}
 
 
-def save_state(state):
-    temp = STATE_FILE.with_suffix(".tmp")
+def save_state(state, path=None):
+    path = STATE_FILE if path is None else path
+    temp = path.with_suffix(".tmp")
 
     temp.write_text(
         json.dumps(state, ensure_ascii=False, indent=2),
         encoding="utf-8"
     )
 
-    temp.replace(STATE_FILE)
+    temp.replace(path)
 
 
-def get_data(api_key):
+def get_data(api_key, group=DEFAULT_GROUP):
+    if group not in SUPPORTED_GROUPS:
+        raise ValueError("Невідома група")
     headers = {
         "X-API-Key": api_key,
         "Accept": "application/json"
@@ -72,7 +84,7 @@ def get_data(api_key):
 
     try:
         response = requests.get(
-            API_URL,
+            API_URL if group == DEFAULT_GROUP else f"https://api.lapka.help/v1/regions/lutsk/queues/{group}",
             headers=headers,
             timeout=20,
             allow_redirects=False
@@ -128,7 +140,7 @@ def get_data(api_key):
 
 
 
-def validate_lapka_data(data, now):
+def validate_lapka_data(data, now, group=DEFAULT_GROUP):
     if not isinstance(data, dict):
         raise ValueError("Некоректна відповідь API")
     region, operator, queue = (data.get(k) for k in ("region", "operator", "queue"))
@@ -138,7 +150,7 @@ def validate_lapka_data(data, now):
     checks = (
         ("Дата", region.get("todayDateIso"), now.date().isoformat()),
         ("Регіон", region.get("slug"), "lutsk"),
-        ("Група", queue.get("id"), "3.1"),
+        ("Група", queue.get("id"), group),
     )
     mismatches = []
     for label, actual, expected in checks:
@@ -919,7 +931,7 @@ def check_reminders(schedules, history, sender, persist, now=None):
                 persist()
 
 
-def check_emergency(operator, state, sender, persist):
+def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
     emergency = operator.get("hasEmergency")
 
     if not isinstance(emergency, bool):
@@ -945,8 +957,9 @@ def check_emergency(operator, state, sender, persist):
             "⚠️ Аварійний режим\n\n"
             "Волиньобленерго повідомляє про аварійний режим.\n\n"
             "Можливі відключення поза графіком.\n"
-            "Застосування ГАВ до Лудинської ОС не підтверджено.\n\n"
-            "Джерело: Лапка Світла"
+            + ("Застосування ГАВ до Лудинської ОС не підтверджено.\n\n"
+               if group == DEFAULT_GROUP else "Застосування ГАВ саме до цієї групи не підтверджено.\n\n")
+            + "Джерело: Лапка Світла"
         )
 
     else:
@@ -993,7 +1006,7 @@ def valid_lapka_updated(updated, now):
         return False
 
 
-def send_monitor_watchdog(message):
+def send_monitor_watchdog(message, group=DEFAULT_GROUP):
     # Якщо задані окремі секрети адміністратора, попередження йде приватно.
     # Не використовуємо виробничий CHANNEL як запасну адресу.
     token = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip()
@@ -1001,8 +1014,11 @@ def send_monitor_watchdog(message):
     digits = chat_id.removeprefix("-")
     if not token or not digits.isascii() or not digits.isdecimal():
         return False
-    if int(chat_id) in (0, CHANNEL):
+    # Службові сповіщення не повинні потрапляти в жоден канал.
+    if int(chat_id) <= 0:
         return False
+    if group != DEFAULT_GROUP:
+        message = f"Група {group}\n\n{message}"
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -1015,7 +1031,7 @@ def send_monitor_watchdog(message):
         return False
 
 
-def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
+def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT_GROUP):
     # Контролюємо саме зникнення/пошкодження стану монітора, а не окремі
     # помилки джерела: про останні сповіщає сам cloud_monitor.py.
     age_limit = 10 * 60
@@ -1028,7 +1044,7 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
         if previous.get("last_alert_at"):
             message = "✅ Контроль монітора | Свіжий стан знову доступний."
             print(message)
-            if not send_monitor_watchdog(message):
+            if not send_monitor_watchdog(message, group):
                 print("Відновлення: службовий Telegram недоступний або не налаштований")
                 # Залишаємо запис, щоб повторити повідомлення після відновлення Telegram.
                 if previous.get("reported_via") == "telegram":
@@ -1064,7 +1080,7 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
         "Непідтверджені графіки заблоковано."
     )
     print(message)
-    delivered = send_monitor_watchdog(message)
+    delivered = send_monitor_watchdog(message, group)
     previous["last_alert_at"] = now.isoformat()
     previous["reported_via"] = "telegram" if delivered else "github"
     state["_monitor_watchdog"] = previous
@@ -1074,7 +1090,7 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist):
 
 
 
-def lapka_watchdog(state, now, error, persist):
+def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
     """Track consecutive failed checks; True means GitHub fallback is needed."""
     key = "_lapka_watchdog"
     previous = state.get(key, {})
@@ -1116,7 +1132,7 @@ def lapka_watchdog(state, now, error, persist):
 
         message = "✅ Лапка Світла | Роботу відновлено. Дані знову проходять перевірку."
         print(message)
-        delivered = send_monitor_watchdog(message)
+        delivered = send_monitor_watchdog(message, group)
         if delivered:
             state.pop(key, None)
         else:
@@ -1156,7 +1172,7 @@ def lapka_watchdog(state, now, error, persist):
         "Нагадування заблоковані, якщо аварійний статус невідомий."
     )
     print(message)
-    delivered = send_monitor_watchdog(message)
+    delivered = send_monitor_watchdog(message, group)
     previous["last_alert_at"] = now.isoformat()
     previous["reported_via"] = "telegram" if delivered else "github"
     state[key] = previous
@@ -1166,6 +1182,26 @@ def lapka_watchdog(state, now, error, persist):
     return not delivered
 
 
+def production_destinations(group):
+    """Never fall back to group 3.1 destinations for a new group."""
+    if group == DEFAULT_GROUP:
+        return CHANNEL, os.environ.get("VIBER_CHANNEL_TOKEN"), os.environ.get("VIBER_SENDER_ID")
+    if group != "5.1":
+        raise ValueError("Невідома група")
+    chat = os.environ.get("TELEGRAM_CHAT_ID_5_1", "").strip()
+    token = os.environ.get("VIBER_CHANNEL_TOKEN_5_1", "").strip()
+    sender = os.environ.get("VIBER_SENDER_ID_5_1", "").strip()
+    if not (chat.startswith("-100") and chat[1:].isascii() and chat[1:].isdecimal()
+            and len(chat) > 4 and int(chat) != CHANNEL):
+        raise SystemExit("Група 5.1: потрібен окремий TELEGRAM_CHAT_ID_5_1 (ID каналу -100...)")
+    if not token or not sender:
+        raise SystemExit("Група 5.1: потрібні VIBER_CHANNEL_TOKEN_5_1 та VIBER_SENDER_ID_5_1")
+    if token in (os.environ.get("VIBER_CHANNEL_TOKEN", "").strip(),
+                 os.environ.get("VIBER_TEST_CHANNEL_TOKEN", "").strip()):
+        raise SystemExit("Група 5.1: Viber-токен має бути окремим")
+    return int(chat), token, sender
+
+
 def main():
     api_key = os.environ.get("LAPKA_API_KEY")
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -1173,9 +1209,13 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--mode", choices=("normal", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-dual", "test-viber-dual"), default="normal")
+    parser.add_argument("--group", choices=SUPPORTED_GROUPS, default=DEFAULT_GROUP)
+    parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-dual", "test-viber-dual"), default="normal")
     args = parser.parse_args()
-    dry_run = args.dry_run
+    group = args.group
+    state_path = group_state_file(group)
+    dry_run = args.dry_run or args.mode == "check"
+    print("Група:", group, flush=True)
     print("Режим запуску:", args.mode)
     test_mode = args.mode.startswith("test-")
     viber_test = args.mode.startswith("test-viber-")
@@ -1183,15 +1223,34 @@ def main():
     test_viber_token = os.environ.get("VIBER_TEST_CHANNEL_TOKEN", "").strip()
     test_viber_id = os.environ.get("VIBER_TEST_SENDER_ID", "").strip()
     images_token = os.environ.get("IMAGES_REPO_TOKEN", "").strip()
-    if viber_test and (not all((test_viber_token, test_viber_id)) or (mode != "reminder" and not images_token) or test_viber_token == os.environ.get("VIBER_CHANNEL_TOKEN") or test_viber_id == os.environ.get("VIBER_SENDER_ID")):
+    if viber_test and (
+        not all((test_viber_token, test_viber_id))
+        or (mode != "reminder" and not images_token)
+        or test_viber_token in (
+            os.environ.get("VIBER_CHANNEL_TOKEN", "").strip(),
+            os.environ.get("VIBER_CHANNEL_TOKEN_5_1", "").strip()
+        )
+        or test_viber_id == os.environ.get("VIBER_SENDER_ID")
+    ):
         raise SystemExit("Viber тест: потрібні окремі тестові секрети (для графіків також IMAGES_REPO_TOKEN)")
     test_chat = os.environ.get("TELEGRAM_TEST_CHAT_ID", "").strip()
     if test_mode and not viber_test and (not token or not test_chat.isascii() or not test_chat.isdecimal() or int(test_chat) <= 0):
         raise SystemExit("Тест: потрібні токен і додатний числовий TELEGRAM_TEST_CHAT_ID")
+    # Режим check і особисті тести не потребують адрес нових каналів.
+    production_chat = None
+    viber_token, viber_id = None, None
+    if not test_mode and not dry_run:
+        if group != DEFAULT_GROUP:
+            if os.environ.get("GROUP_5_1_ENABLED", "").lower() != "true":
+                raise SystemExit("Група 5.1: автоматичні публікації ще не ввімкнено")
+            if not token or not images_token:
+                raise SystemExit("Група 5.1: потрібні TELEGRAM_BOT_TOKEN та IMAGES_REPO_TOKEN")
+        production_chat, viber_token, viber_id = production_destinations(group)
+    test_label = "Тестове повідомлення" if group == DEFAULT_GROUP else f"Тестове повідомлення | Група {group}"
     if test_mode and mode == "reminder":
         # Fixed sample, isolated from production history and all schedule APIs.
         message = create_reminder(15, 18 * 60 + 30, 20 * 60 + 30)
-        message += "\n\nТестове повідомлення"
+        message += "\n\n" + test_label
         sender = (
             (lambda text: send_viber(text, test_viber_token, test_viber_id))
             if viber_test else
@@ -1214,7 +1273,7 @@ def main():
             sample_now.date(), sample_slots, "21:41", changed=True,
             now=sample_now, previous_slots=old_slots
         )
-        message = "🧪 Тестове повідомлення\n\n" + append_verified_preview(message, preview)
+        message = "🧪 " + test_label + "\n\n" + append_verified_preview(message, preview)
         sender = (
             (lambda text: send_viber_photo(
                 text, test_viber_token, test_viber_id, sample_slots, images_token,
@@ -1232,7 +1291,7 @@ def main():
             print("Тест: подвійне зображення підтверджено")
         return
 
-    state = load_state()
+    state = {} if mode == "check" else load_state(state_path)
     errors = []
     queue, operator = {}, {}
     lapka_error = None
@@ -1245,10 +1304,10 @@ def main():
         now = datetime.now(KYIV)
     else:
         try:
-            data = get_data(api_key)
+            data = get_data(api_key, group)
             # Одна дата для валідації Лапки та подальшого вибору графіків.
             now = datetime.now(KYIV)
-            region, operator, queue = validate_lapka_data(data, now)
+            region, operator, queue = validate_lapka_data(data, now, group)
             updated = operator.get("updatedAt") or region.get("updatedAt") or "невідомо"
             if not isinstance(operator.get("hasEmergency"), bool):
                 lapka_error = "Аварійний статус невідомий"
@@ -1266,7 +1325,7 @@ def main():
     monitor_status = {}
     heartbeat_age = None
     try:
-        official, monitor_status, heartbeat_age = get_official_monitor(now)
+        official, monitor_status, heartbeat_age = get_official_monitor(now, group)
     except (requests.RequestException, ValueError, RuntimeError, TypeError) as error:
         print("Стан офіційного монітора невідомий:", type(error).__name__, str(error))
         official = {}
@@ -1274,6 +1333,26 @@ def main():
         print(f"Монітор: вік останньої перевірки {round(heartbeat_age)} сек")
     if heartbeat_age is None or heartbeat_age > MAX_AGE_SECONDS:
         print("ПОПЕРЕДЖЕННЯ: немає свіжого стану монітора; непідтверджені графіки заблоковано")
+
+    if mode == "check":
+        # Не торкаємося історії, каналів або службових сповіщень.
+        keys = [(today + timedelta(days=offset)).isoformat() for offset in (0, 1)]
+        healthy = (
+            heartbeat_age is not None and heartbeat_age <= MAX_AGE_SECONDS
+            and all(monitor_status.get(key, {}).get("status") in ("verified", "absent") for key in keys)
+        )
+        for key in keys:
+            status = monitor_status.get(key, {}).get("status", "unknown")
+            if status == "verified" and key in official:
+                slots = official[key]["slots"]
+                intervals = ", ".join(f"{format_time(a)}–{format_time(b)}" for a,b in outage_intervals(slots))
+                print(f"{group} | {key} | {intervals or 'Без відключень'}")
+            else:
+                print(f"{group} | {key} | {status}")
+        if not healthy or lapka_error is not None or errors:
+            raise SystemExit("Діагностика: джерела не пройшли перевірку")
+        print("Діагностика: обидва джерела пройшли перевірку")
+        return
 
     if test_mode:
         if viber_test:
@@ -1285,17 +1364,15 @@ def main():
         def persist():
             pass
     else:
-        viber_token = os.environ.get("VIBER_CHANNEL_TOKEN")
-        viber_id = os.environ.get("VIBER_SENDER_ID")
         channels = []
-        if token:
-            channels.append(("Telegram", state, lambda message: send_telegram(message, token)))
+        if token and production_chat is not None:
+            channels.append(("Telegram", state, lambda message: send_telegram(message, token, production_chat)))
         if viber_token and viber_id:
             channels.append(("Viber", state.setdefault("_viber", {}),
                              lambda message: send_viber(message, viber_token, viber_id)))
-        elif viber_token or viber_id or os.environ.get("GITHUB_ACTIONS") == "true":
+        elif not dry_run and (viber_token or viber_id or os.environ.get("GITHUB_ACTIONS") == "true"):
             errors.append("Viber: неповні налаштування")
-        if not token and os.environ.get("GITHUB_ACTIONS") == "true":
+        if not dry_run and not token and os.environ.get("GITHUB_ACTIONS") == "true":
             errors.append("Telegram: відсутній токен")
         if not channels:
             channels.append(("Тест", state, None))
@@ -1305,18 +1382,18 @@ def main():
 
         def persist():
             if not dry_run:
-                save_state(state)
+                save_state(state, state_path)
 
         if mode == "normal" and not dry_run:
-            if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist):
+            if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist, group):
                 errors.append("Контроль монітора: немає свіжого стану; службовий Telegram недоступний")
-            if lapka_watchdog(state, now, lapka_error, persist):
+            if lapka_watchdog(state, now, lapka_error, persist, group):
                 errors.append("Контроль Лапки: службовий Telegram недоступний")
 
         for name, history, sender in channels:
             print(f"\nАварійний режим: {name}")
             try:
-                check_emergency(operator, history, sender, persist)
+                check_emergency(operator, history, sender, persist, group)
             except RuntimeError as error:
                 errors.append(f"{name}: {error}")
 
@@ -1436,7 +1513,7 @@ def main():
                 want_image = remaining or dual_preview is not None
                 schedule_sender = sender
                 if sender is not None and name in ("Telegram", "Особистий Telegram"):
-                    chat_id = test_chat if test_mode else CHANNEL
+                    chat_id = test_chat if test_mode else production_chat
                     source = chosen["source"]
                     if want_image:
                         schedule_sender = lambda text: send_telegram_photo(
@@ -1454,6 +1531,8 @@ def main():
                         schedule_sender = lambda text: send_viber_photo(
                             text, viber_token, viber_id, slots, images_token, dual_preview=dual_preview
                         )
+                if test_mode and group != DEFAULT_GROUP:
+                    message = "🧪 " + test_label + "\n\n" + message
                 delivery = []
                 if publish(message, schedule_sender, on_result=delivery.append):
                     history[key] = slots
