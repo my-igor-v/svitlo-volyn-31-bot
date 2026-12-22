@@ -12,7 +12,9 @@ from pathlib import Path
 
 DEFAULT_GROUP = "3.1"
 SUPPORTED_GROUPS = (DEFAULT_GROUP, "5.1")
-API_URL = "https://api.lapka.help/v1/regions/lutsk/queues/3.1"
+API_URL = "https://api.lapka.help/v1/regions/lutsk"
+LAPKA_OPERATOR_KEY = "volynska_oblast_oblenergo"
+LAPKA_SNAPSHOT_MAX_AGE_SECONDS = 5 * 60
 OFFICIAL_SCHEDULE_URL = (
     "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/"
     "hrafik-vidkliuchen/pagephp.php#move&gsc.tab=0"
@@ -71,20 +73,21 @@ def save_state(state, path=None):
     temp.replace(path)
 
 
-def get_data(api_key, group=DEFAULT_GROUP):
-    if group not in SUPPORTED_GROUPS:
-        raise ValueError("Невідома група")
+def fetch_lapka_region(api_key):
+    """Один запит до регіонального API для всіх черг."""
+    if not api_key or not api_key.strip():
+        raise RuntimeError("Не задано LAPKA_API_KEY")
     headers = {
         "X-API-Key": api_key,
         "Accept": "application/json"
     }
 
-    print("Отримання даних API: 1/1")
+    print("Отримання даних API: 1/1 | Волинська область (усі черги)")
     print("Час початку запиту:", datetime.now(KYIV).isoformat())
 
     try:
         response = requests.get(
-            API_URL if group == DEFAULT_GROUP else f"https://api.lapka.help/v1/regions/lutsk/queues/{group}",
+            API_URL,
             headers=headers,
             timeout=20,
             allow_redirects=False
@@ -103,7 +106,11 @@ def get_data(api_key, group=DEFAULT_GROUP):
             "Last-Modified",
             "CF-Cache-Status",
             "X-Cache",
-            "Via"
+            "Via",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "X-RateLimit-Rpm-Remaining"
         ):
             print(f"{header}: {response.headers.get(header, 'відсутній')}")
 
@@ -125,12 +132,6 @@ def get_data(api_key, group=DEFAULT_GROUP):
         if not isinstance(data, dict):
             raise ValueError("Некоректна відповідь API")
 
-        if not all(
-            key in data
-            for key in ("region", "operator", "queue")
-        ):
-            raise ValueError("Неповна відповідь API")
-
         return data
 
     except (requests.RequestException, ValueError) as error:
@@ -138,6 +139,118 @@ def get_data(api_key, group=DEFAULT_GROUP):
             f"Помилка отримання API: {type(error).__name__}"
         ) from None
 
+
+
+def extract_lapka_queue(data, group):
+    """Перетворення регіональної відповіді на попередній формат бота."""
+    if group not in SUPPORTED_GROUPS:
+        raise ValueError("Невідома група")
+    if not isinstance(data, dict):
+        raise ValueError("Некоректна регіональна відповідь Лапки")
+    if data.get("appSlug") != "lutsk" or data.get("areaSlug") != "volynska-oblast":
+        raise ValueError("Некоректний регіон Лапки")
+    operators = data.get("operators")
+    if not isinstance(operators, list):
+        raise ValueError("Лапка: відсутній список операторів")
+    matches = [
+        item for item in operators
+        if isinstance(item, dict) and item.get("key") == LAPKA_OPERATOR_KEY
+    ]
+    if len(matches) != 1:
+        raise ValueError("Лапка: оператор Волиньобленерго відсутній або дублюється")
+    operator = matches[0]
+    if (operator.get("type") != "oblenergo"
+            or operator.get("code") != "oblenergo"
+            or data.get("defaultOperatorKey") != LAPKA_OPERATOR_KEY):
+        raise ValueError("Лапка: некоректний оператор Волиньобленерго")
+    queues = operator.get("queues")
+    if not isinstance(queues, list):
+        raise ValueError("Лапка: відсутній список черг Волиньобленерго")
+    matches = [
+        item for item in queues
+        if isinstance(item, dict) and item.get("id") == group
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Лапка: група {group} відсутня або дублюється у Волиньобленерго")
+    # Далі працюють усі попередні перевірки дати, групи, джерел
+    # та аварійного статусу. Дату і час оновлення не вигадуємо.
+    return {
+        "region": {
+            "slug": data.get("appSlug"),
+            "todayDateIso": data.get("todayDateIso"),
+            "updatedAt": data.get("updatedAt"),
+        },
+        "operator": {
+            "key": operator.get("key"),
+            "hasEmergency": operator.get("hasEmergency"),
+            "updatedAt": operator.get("updatedAt"),
+        },
+        "queue": matches[0],
+    }
+
+
+def save_lapka_snapshot(api_key, path):
+    """Підготовка одного знімка для двох незалежних процесів runner."""
+    path = Path(path)
+    # Не використовуємо попередній знімок, навіть якщо цей запит не вдався.
+    path.unlink(missing_ok=True)
+    try:
+        data = fetch_lapka_region(api_key)
+        snapshot = {"schema_version": 1, "data": data}
+    except (RuntimeError, ValueError, TypeError) as error:
+        # fetch_lapka_region формує безпечні повідомлення без токена.
+        print("Лапка недоступна:", str(error))
+        snapshot = {"schema_version": 1, "error": str(error)}
+    snapshot["fetched_at"] = datetime.now(KYIV).isoformat()
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(snapshot, ensure_ascii=False),
+        encoding="utf-8"
+    )
+    temporary.replace(path)
+    print("Спільний знімок Лапки підготовлено; статус:",
+          "помилка API" if "error" in snapshot else "отримано")
+
+
+def read_lapka_snapshot(path):
+    try:
+        snapshot = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 1:
+            raise ValueError("schema")
+        fetched_at = datetime.fromisoformat(snapshot["fetched_at"])
+        if fetched_at.tzinfo is None:
+            raise ValueError("timezone")
+        age = (datetime.now(KYIV) - fetched_at).total_seconds()
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        raise RuntimeError("Спільний знімок Лапки відсутній або пошкоджений") from None
+    if not 0 <= age <= LAPKA_SNAPSHOT_MAX_AGE_SECONDS:
+        raise RuntimeError("Спільний знімок Лапки застарів або має некоректний час")
+    print(f"Лапка | Спільний знімок; вік {round(age)} сек; додаткових API-запитів: 0")
+    if "error" in snapshot:
+        # Не повторюємо невдалий запит для кожної черги.
+        error = snapshot["error"]
+        if not isinstance(error, str) or not error:
+            raise RuntimeError("Некоректний статус спільного знімка Лапки")
+        raise RuntimeError(error)
+    if not isinstance(snapshot.get("data"), dict):
+        raise RuntimeError("Спільний знімок Лапки не містить даних")
+    return snapshot["data"]
+
+
+def get_data(api_key, group=DEFAULT_GROUP):
+    if group not in SUPPORTED_GROUPS:
+        raise ValueError("Невідома група")
+    snapshot_path = os.environ.get("LAPKA_SNAPSHOT_FILE")
+    if snapshot_path is not None:
+        # У GitHub Actions навіть відсутній/пошкоджений знімок НЕ є
+        # підставою для додаткового запиту або переходу на старий API.
+        if not snapshot_path:
+            raise RuntimeError("Не задано шлях до спільного знімка Лапки")
+        data = read_lapka_snapshot(snapshot_path)
+    else:
+        # Самостійний локальний запуск отримує регіональні дані один раз.
+        data = fetch_lapka_region(api_key)
+    return extract_lapka_queue(data, group)
 
 
 def validate_lapka_data(data, now, group=DEFAULT_GROUP):
@@ -183,7 +296,7 @@ def convert_slots(raw_slots):
         slots = []
 
         for slot in raw_slots:
-            if slot not in mapping:
+            if not isinstance(slot, str) or slot not in mapping:
                 print("Невідомий статус:", slot)
                 return None
 
@@ -1208,10 +1321,15 @@ def main():
 
     import argparse
     parser = argparse.ArgumentParser()
+    parser.add_argument("--fetch-lapka", metavar="PATH",
+                        help="Отримати спільний регіональний знімок і завершити запуск")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--group", choices=SUPPORTED_GROUPS, default=DEFAULT_GROUP)
     parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-dual", "test-viber-dual"), default="normal")
     args = parser.parse_args()
+    if args.fetch_lapka is not None:
+        save_lapka_snapshot(api_key, args.fetch_lapka)
+        return
     group = args.group
     state_path = group_state_file(group)
     dry_run = args.dry_run or args.mode == "check"

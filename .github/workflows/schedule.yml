@@ -40,8 +40,8 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # Один runner і два незалежні кроки. Кожна група має попередній
-    # ліміт 5 хв, спільний ліміт враховує підготовку та збереження стану.
+    # Один runner, один запит до Лапки та два незалежні кроки.
+    # Кожна група має ліміт 5 хв, спільний ліміт враховує підготовку.
     timeout-minutes: 12
     steps:
       - name: Checkout repository
@@ -55,12 +55,19 @@ jobs:
       - name: Install dependencies
         id: dependencies
         run: pip install -r requirements.txt
+      - name: Fetch Lapka schedules | all queues
+        if: ${{ inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
+        timeout-minutes: 1
+        env:
+          LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
+        run: python -u bot.py --fetch-lapka "$RUNNER_TEMP/lapka-region.json"
       - name: Check electricity schedules | 3.1
-        if: ${{ inputs.group != '5.1' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
         timeout-minutes: 5
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
+          LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
           VIBER_CHANNEL_TOKEN: ${{ secrets.VIBER_CHANNEL_TOKEN }}
           VIBER_SENDER_ID: ${{ secrets.VIBER_SENDER_ID }}
           TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
@@ -81,6 +88,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
+          LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
           VIBER_CHANNEL_TOKEN: ${{ secrets.VIBER_CHANNEL_TOKEN }}
           VIBER_SENDER_ID: ${{ secrets.VIBER_SENDER_ID }}
           TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
