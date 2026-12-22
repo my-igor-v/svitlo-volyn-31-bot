@@ -3,6 +3,7 @@ import requests
 import os
 import json
 from html import escape
+from urllib.parse import urlencode
 from time import perf_counter
 from math import ceil
 
@@ -12,6 +13,10 @@ from pathlib import Path
 
 DEFAULT_GROUP = "3.1"
 SUPPORTED_GROUPS = (DEFAULT_GROUP, "5.1")
+GROUP_CHANNEL_URLS = {
+    "3.1": "https://t.me/svitlo_volyn_3_1",
+    "5.1": "https://t.me/svitlo_volyn_5_1",
+}
 API_URL = "https://api.lapka.help/v1/regions/lutsk"
 LAPKA_OPERATOR_KEY = "volynska_oblast_oblenergo"
 LAPKA_SNAPSHOT_MAX_AGE_SECONDS = 5 * 60
@@ -640,7 +645,19 @@ def format_telegram_schedule(message, source):
     return "\n".join(lines)
 
 
-def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None):
+def telegram_share_markup(group):
+    query = urlencode({
+        "url": GROUP_CHANNEL_URLS[group],
+        "text": f"Графіки відключень світла на Волині — група {group}.",
+    })
+    return {"inline_keyboard": [[{
+        "text": "🤝 Запросити сусідів",
+        "url": "https://t.me/share/url?" + query,
+    }]]}
+
+
+def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None, reply_markup=None):
+    fallback_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     started = perf_counter()
     try:
         info = []
@@ -661,11 +678,13 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
             caption = format_telegram_schedule(caption, source)
     except Exception as error:
         print(f"Генерація PNG: {type(error).__name__}; резервний текст")
-        send_telegram(message, token, chat_id, source=source)
+        send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
         return False
     print(f"Генерація PNG: {perf_counter()-started:.3f} с; {len(photo)} байт")
     started = perf_counter()
     data = {"chat_id": chat_id, "caption": caption, "show_caption_above_media": "true"}
+    if reply_markup is not None:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     if source is not None:
         data["parse_mode"] = "HTML"
     try:
@@ -678,19 +697,21 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
         result = response.json()
     except (requests.RequestException, ValueError) as error:
         print(f"Фото: результат невідомий ({type(error).__name__}); резервний текст, можливий дубль")
-        send_telegram(message, token, chat_id, source=source)
+        send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
         return False
     finally:
         print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
     if response.ok and isinstance(result, dict) and result.get("ok") is True:
         return True  # API confirmed the image, not the text fallback.
     print(f"Фото не підтверджено: HTTP {response.status_code}; резервний текст")
-    send_telegram(message, token, chat_id, source=source)
+    send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
     return False
 
 
-def send_telegram(message, token, chat_id=CHANNEL, *, source=None):
+def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=None):
     payload = {"chat_id": chat_id, "text": message}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     if source is not None:
         payload.update(
             text=format_telegram_schedule(message, source),
@@ -1633,12 +1654,18 @@ def main():
                 if sender is not None and name in ("Telegram", "Особистий Telegram"):
                     chat_id = test_chat if test_mode else production_chat
                     source = chosen["source"]
+                    # The primary schedule date, not the presence of a tomorrow preview,
+                    # determines whether this publication gets the share button.
+                    button_kwargs = {"reply_markup": telegram_share_markup(group)} if day == "tomorrow" else {}
                     if want_image:
                         schedule_sender = lambda text: send_telegram_photo(
-                            text, token, chat_id, slots, source=source, dual_preview=dual_preview
+                            text, token, chat_id, slots, source=source, dual_preview=dual_preview,
+                            **button_kwargs
                         )
                     else:
-                        schedule_sender = lambda text: send_telegram(text, token, chat_id, source=source)
+                        schedule_sender = lambda text: send_telegram(
+                            text, token, chat_id, source=source, **button_kwargs
+                        )
                 elif sender is not None and want_image:
                     if name == "Тестовий Viber":
                         schedule_sender = lambda text: send_viber_photo(
