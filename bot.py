@@ -1117,6 +1117,28 @@ def check_restore_reminders(schedules, history, sender, persist, now=None, *, te
                 persist()
 
 
+def create_emergency_message(emergency):
+    if emergency:
+        return (
+            "⚠️ Аварійний режим\n"
+            "Волиньобленерго повідомляє про аварійний режим.\n"
+            "Можливі відключення поза графіком."
+        )
+    else:
+        return (
+            "ℹ️ Аварійний режим Волиньобленерго більше не активний."
+        )
+
+
+def send_telegram_emergency(message, token, chat_id):
+    # Only the introductory emergency heading is bold. Escape plain text first.
+    text = escape(message)
+    heading = "⚠️ Аварійний режим\n"
+    if text.startswith(heading):
+        text = "⚠️ <b>Аварійний режим</b>\n" + text[len(heading):]
+    send_telegram(text, token, chat_id, parse_mode="HTML")
+
+
 def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
     emergency = operator.get("hasEmergency")
 
@@ -1138,17 +1160,7 @@ def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
 
         return
 
-    if emergency:
-        message = (
-            "⚠️ Аварійний режим\n"
-            "Волиньобленерго повідомляє про аварійний режим.\n"
-            "Можливі відключення поза графіком."
-        )
-    else:
-        message = (
-            "ℹ️ Аварійний режим\n"
-            "Аварійний режим Волиньобленерго більше не активний."
-        )
+    message = create_emergency_message(emergency)
 
     if publish(message, sender):
         state["_emergency"] = emergency
@@ -1392,7 +1404,7 @@ def main():
                         help="Отримати спільний регіональний знімок і завершити запуск")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--group", choices=SUPPORTED_GROUPS, default=DEFAULT_GROUP)
-    parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-restore-reminder", "test-viber-restore-reminder", "test-dual", "test-viber-dual"), default="normal")
+    parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-restore-reminder", "test-viber-restore-reminder", "test-emergency", "test-viber-emergency", "test-dual", "test-viber-dual"), default="normal")
     args = parser.parse_args()
     if args.fetch_lapka is not None:
         save_lapka_snapshot(api_key, args.fetch_lapka)
@@ -1410,7 +1422,7 @@ def main():
     images_token = os.environ.get("IMAGES_REPO_TOKEN", "").strip()
     if viber_test and (
         not all((test_viber_token, test_viber_id))
-        or (mode not in ("reminder", "restore-reminder") and not images_token)
+        or (mode not in ("reminder", "restore-reminder", "emergency") and not images_token)
         or test_viber_token in (
             os.environ.get("VIBER_CHANNEL_TOKEN", "").strip(),
             os.environ.get("VIBER_CHANNEL_TOKEN_5_1", "").strip()
@@ -1458,6 +1470,18 @@ def main():
             ))
         )
         publish(message, None if dry_run else sender)
+        return
+
+    if test_mode and mode == "emergency":
+        # The same formatter as production, but no real status or history.
+        sender = (
+            (lambda text: send_viber(text, test_viber_token, test_viber_id))
+            if viber_test else
+            (lambda text: send_telegram_emergency(text, token, test_chat))
+        )
+        for emergency in (True, False):
+            message = create_emergency_message(emergency) + "\n\n" + test_label
+            publish(message, None if dry_run else sender)
         return
 
     if test_mode and mode == "dual":
@@ -1594,7 +1618,12 @@ def main():
         for name, history, sender in channels:
             print(f"\nАварійний режим: {name}")
             try:
-                check_emergency(operator, history, sender, persist, group)
+                emergency_sender = sender
+                if sender is not None and name == "Telegram":
+                    emergency_sender = lambda message: send_telegram_emergency(
+                        message, token, production_chat
+                    )
+                check_emergency(operator, history, emergency_sender, persist, group)
             except RuntimeError as error:
                 errors.append(f"{name}: {error}")
 
