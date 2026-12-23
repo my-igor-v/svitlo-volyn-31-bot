@@ -708,8 +708,10 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
     return False
 
 
-def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=None):
+def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=None, parse_mode=None):
     payload = {"chat_id": chat_id, "text": message}
+    if parse_mode is not None:
+        payload["parse_mode"] = parse_mode
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     if source is not None:
@@ -872,6 +874,16 @@ def create_reminder(minutes, start, end):
     return (
         f"🔔 {minutes} хв до відключення\n"
         f"🔴 {format_time(start)}–{format_time(end)}"
+    )
+
+
+def create_restore_reminder(minutes, end, *, telegram_html=False):
+    time = format_time(end)
+    if telegram_html:
+        time = f"<b>{time}</b>"
+    return (
+        f"🔔 {minutes} хв до відновлення електропостачання\n"
+        f"🟢 За графіком: {time}"
     )
 
 
@@ -1346,7 +1358,7 @@ def main():
                         help="Отримати спільний регіональний знімок і завершити запуск")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--group", choices=SUPPORTED_GROUPS, default=DEFAULT_GROUP)
-    parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-dual", "test-viber-dual"), default="normal")
+    parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-restore-reminder", "test-viber-restore-reminder", "test-dual", "test-viber-dual"), default="normal")
     args = parser.parse_args()
     if args.fetch_lapka is not None:
         save_lapka_snapshot(api_key, args.fetch_lapka)
@@ -1364,7 +1376,7 @@ def main():
     images_token = os.environ.get("IMAGES_REPO_TOKEN", "").strip()
     if viber_test and (
         not all((test_viber_token, test_viber_id))
-        or (mode != "reminder" and not images_token)
+        or (mode not in ("reminder", "restore-reminder") and not images_token)
         or test_viber_token in (
             os.environ.get("VIBER_CHANNEL_TOKEN", "").strip(),
             os.environ.get("VIBER_CHANNEL_TOKEN_5_1", "").strip()
@@ -1394,6 +1406,22 @@ def main():
             (lambda text: send_viber(text, test_viber_token, test_viber_id))
             if viber_test else
             (lambda text: send_telegram(text, token, test_chat))
+        )
+        publish(message, None if dry_run else sender)
+        return
+
+    if test_mode and mode == "restore-reminder":
+        # Fixed sample: no schedule API calls, production history or images.
+        message = create_restore_reminder(14, 16 * 60)
+        message += "\n\n" + test_label
+        sender = (
+            (lambda text: send_viber(text, test_viber_token, test_viber_id))
+            if viber_test else
+            (lambda text: send_telegram(
+                create_restore_reminder(14, 16 * 60, telegram_html=True)
+                + "\n\n" + escape(test_label),
+                token, test_chat, parse_mode="HTML"
+            ))
         )
         publish(message, None if dry_run else sender)
         return
