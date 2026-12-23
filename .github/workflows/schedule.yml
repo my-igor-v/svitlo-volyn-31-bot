@@ -23,6 +23,8 @@ on:
           - test-viber-reminder
           - test-restore-reminder
           - test-viber-restore-reminder
+          - test-emergency
+          - test-viber-emergency
           - test-dual
           - test-viber-dual
       group:
@@ -58,7 +60,7 @@ jobs:
         id: dependencies
         run: pip install -r requirements.txt
       - name: Fetch Lapka schedules | all queues
-        if: ${{ inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-restore-reminder' && inputs.mode != 'test-viber-restore-reminder' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
+        if: ${{ inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-restore-reminder' && inputs.mode != 'test-viber-restore-reminder' && inputs.mode != 'test-emergency' && inputs.mode != 'test-viber-emergency' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
         timeout-minutes: 1
         env:
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
