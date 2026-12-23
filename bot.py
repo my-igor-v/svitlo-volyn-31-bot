@@ -1120,7 +1120,7 @@ def check_restore_reminders(schedules, history, sender, persist, now=None, *, te
 def create_emergency_message(emergency):
     if emergency:
         return (
-            "⚠️ Аварійний режим\n"
+            "⚠️ Аварійний режим\n\n"
             "Волиньобленерго повідомляє про аварійний режим.\n"
             "Можливі відключення поза графіком."
         )
@@ -1133,9 +1133,9 @@ def create_emergency_message(emergency):
 def send_telegram_emergency(message, token, chat_id):
     # Only the introductory emergency heading is bold. Escape plain text first.
     text = escape(message)
-    heading = "⚠️ Аварійний режим\n"
+    heading = "⚠️ Аварійний режим\n\n"
     if text.startswith(heading):
-        text = "⚠️ <b>Аварійний режим</b>\n" + text[len(heading):]
+        text = "⚠️ <b>Аварійний режим</b>\n\n" + text[len(heading):]
     send_telegram(text, token, chat_id, parse_mode="HTML")
 
 
