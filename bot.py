@@ -882,15 +882,15 @@ def create_restore_reminder(minutes, end, *, telegram_html=False):
     if telegram_html:
         time = f"<b>{time}</b>"
     return (
-        f"🔔 {minutes} хв до відновлення електропостачання\n"
-        f"🟢 За графіком: {time}"
+        f"✅ {minutes} хв до увімкнення\n"
+        f"🕒 За графіком: {time}"
     )
 
 
 def prune_reminder_history(history, now):
     # Keep current/future dates and yesterday; leave existing schedule history untouched.
     cutoff = (now.date() - timedelta(days=1)).isoformat()
-    for field in ("_schedule_publications", "_reminders"):
+    for field in ("_schedule_publications", "_reminders", "_restore_reminders"):
         entries = history.get(field, {})
         for key in list(entries):
             if key[:10] < cutoff:
@@ -1070,6 +1070,46 @@ def check_reminders(schedules, history, sender, persist, now=None):
             if publish(message, sender):
                 sent_at = now if now is not None else datetime.now(KYIV)
                 history.setdefault("_reminders", {})[key] = {
+                    "status": "sent",
+                    "at": sent_at.isoformat()
+                }
+                prune_reminder_history(history, sent_at)
+                persist()
+
+
+def check_restore_reminders(schedules, history, sender, persist, now=None, *, telegram_html=False):
+    """Remind once per verified outage end, separately for each channel."""
+    for date_key, slots in sorted(schedules.items()):
+        date = datetime.fromisoformat(date_key).date()
+        midnight = datetime(date.year, date.month, date.day, tzinfo=KYIV)
+        for start, end in outage_intervals(slots):
+            current = now if now is not None else datetime.now(KYIV)
+            starts_at = midnight + timedelta(minutes=start)
+            ends_at = midnight + timedelta(minutes=end)
+            seconds = ends_at.timestamp() - current.timestamp()
+            if current.timestamp() < starts_at.timestamp() or not 0 < seconds <= REMINDER_MINUTES * 60:
+                continue
+
+            if end == 1440:
+                # A day boundary alone is not a confirmed restoration.
+                next_date = (date + timedelta(days=1)).isoformat()
+                following = schedules.get(next_date)
+                if not valid_schedule_slots(following) or following[0] != 0:
+                    print("Увімкнення опівночі не підтверджено; нагадування пропущено")
+                    continue
+
+            # Normalize midnight to the next date and 00:00 for deduplication.
+            key = ends_at.strftime("%Y-%m-%dT%H:%M")
+            if key in history.get("_restore_reminders", {}):
+                print(f"Нагадування про увімкнення {key}: вже надіслано")
+                continue
+
+            message = create_restore_reminder(
+                ceil(seconds / 60), end % 1440, telegram_html=telegram_html
+            )
+            if publish(message, sender):
+                sent_at = now if now is not None else datetime.now(KYIV)
+                history.setdefault("_restore_reminders", {})[key] = {
                     "status": "sent",
                     "at": sent_at.isoformat()
                 }
@@ -1739,6 +1779,22 @@ def main():
                     check_reminders(reminder_schedules, history, sender, persist)
                 except (RuntimeError, ValueError) as error:
                     errors.append(f"{name}: нагадування: {error}")
+
+                # Independently check scheduled restoration; failures of the
+                # outage-start notice must not prevent this separate reminder.
+                restore_sender = sender
+                html = sender is not None and name == "Telegram"
+                if html:
+                    restore_sender = lambda message: send_telegram(
+                        message, token, production_chat, parse_mode="HTML"
+                    )
+                try:
+                    check_restore_reminders(
+                        reminder_schedules, history, restore_sender, persist,
+                        telegram_html=html
+                    )
+                except (RuntimeError, ValueError) as error:
+                    errors.append(f"{name}: нагадування про увімкнення: {error}")
 
     expected = 1 if mode in ("today", "tomorrow") else 2
     print(f"\nОтримано графіків: {received}/{expected}")
