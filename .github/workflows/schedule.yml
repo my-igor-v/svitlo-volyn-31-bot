@@ -6,7 +6,7 @@ on:
         description: 'Режим запуску'
         type: choice
         required: false
-        default: normal
+        default: check
         options:
           - normal
           - check
@@ -37,12 +37,13 @@ on:
           - '3.1'
           - '5.1'
 permissions:
-  contents: write
+  contents: read
 concurrency:
-  group: electricity-schedule
+  group: electricity-schedule-preview
   cancel-in-progress: false
 jobs:
   publish:
+    if: github.ref == 'refs/heads/preview-schedule-design' && (inputs.mode == 'check' || startsWith(inputs.mode, 'test-'))
     runs-on: ubuntu-latest
     # Один runner, один запит до Лапки та два незалежні кроки.
     # Кожна група має ліміт 5 хв, спільний ліміт враховує підготовку.
@@ -51,7 +52,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Setup Python
         uses: actions/setup-python@v5
         with:

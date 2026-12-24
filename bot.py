@@ -490,118 +490,49 @@ def create_message(date, slots, updated, changed, now=None, previous_slots=None)
     return "\n".join(lines).rstrip()
 
 
-def create_schedule_image(slots, info=()):
-    from io import BytesIO
-    from PIL import Image, ImageDraw, ImageFont
-
-    if len(slots) != 48 or any(v not in (0, 1) for v in slots):
-        raise RuntimeError("Некоректні інтервали для зображення")
-
-    image = Image.new("RGB", (1200, 400), "#172532")
-    draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=28)
-    colors = ("#008c55", "#ef4148")
-    for hour in range(24):
-        x = 100 + round(hour * 1000 / 24)
-        cell = Image.new("RGB", (36, 69), colors[slots[2 * hour]])
-        ImageDraw.Draw(cell).rectangle((18, 0, 35, 68), fill=colors[slots[2 * hour + 1]])
-        mask = Image.new("L", cell.size, 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, 35, 68), radius=8, fill=255)
-        image.paste(cell, (x, 62), mask)
-        draw.text((x + 18, 151), f"{hour:02d}", font=font, fill="#93acc3", anchor="mm")
-    # Shorten only the image label; keep the schedule qualification
-    # in the plain-text fallback if sending an image fails.
-    info = [
-        (kind, "До увімкнення: " if kind == "restore" else label, value)
-        for kind, label, value in info
-    ]
-    for size in range(46, 30, -1):
-        try:
-            regular = ImageFont.truetype("DejaVuSans.ttf", size)
-        except OSError:
-            regular = ImageFont.truetype("arial.ttf", size)
-
-        if all(
-            158 + regular.getlength(label)
-            + regular.getlength(value) <= 1088
-            for _, label, value in info
-        ):
-            break
-    for index, (kind, label, value) in enumerate(info):
-        y = 220 + index * 62
-        x = 106
-        color = "#65d6a0" if kind == "restore" else "#f35b62"
-        if kind == "total":
-            draw.line([(x+22,y-20),(x+4,y+3),(x+17,y+3),(x+12,y+20),(x+36,y-5),(x+23,y-5),(x+22,y-20)], fill=color, width=3, joint="curve")
-            draw.line((x+2,y-20,x+38,y+20), fill="#172532", width=8)
-            draw.line((x+2,y-20,x+38,y+20), fill=color, width=3)
+def split_schedule_caption(message):
+    info = []
+    caption_lines = []
+    for line in message.splitlines():
+        if line.startswith(("⏱", "⏳")):
+            label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
+            kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
+            info.append((kind, label + ": ", value))
         else:
-            draw.ellipse((x+3,y-16,x+35,y+16), outline=color, width=4)
-            draw.line((x+19,y-16,x+19,y-24), fill=color, width=4)
-            draw.line((x+12,y-24,x+26,y-24), fill=color, width=4)
-            draw.line((x+19,y-9,x+19,y+1,x+26,y+5), fill=color, width=3)
-        tx = 158
-        draw.text((tx,y), label, font=regular, fill="#93acc3", anchor="lm")
-        tx += draw.textlength(label, font=regular)
-        draw.text((tx,y), value, font=regular, fill="#ffffff", anchor="lm")
-    output = BytesIO()
-    image.save(output, format="PNG")
-    return output.getvalue()
+            caption_lines.append(line)
+    return info, caption_lines
 
 
+def create_schedule_image(slots, info=(), *, viber=False):
+    from schedule_image import encode, render_day
 
-def create_dual_schedule_image(slots, info, preview):
-    """One PNG, two dated 24-hour scales. Keep the existing hourly renderer."""
-    from io import BytesIO
-    from PIL import Image, ImageDraw, ImageFont
+    if not valid_schedule_slots(slots):
+        raise RuntimeError("Некоректні інтервали для зображення")
+    if not any(slots):
+        return None
+    return encode(render_day(slots, info), viber=viber)
 
-    tomorrow_slots = preview.get("slots")
-    if not valid_schedule_slots(slots) or not valid_schedule_slots(tomorrow_slots):
+
+def create_dual_schedule_image(slots, info, preview, *, now=None, viber=False):
+    from schedule_image import encode, render_pair
+
+    tomorrow = preview.get("slots")
+    if not valid_schedule_slots(slots) or not valid_schedule_slots(tomorrow):
         raise RuntimeError("Некоректні інтервали подвійного графіка")
-    tomorrow_date = datetime.fromisoformat(preview["date"]).date()
-    today_date = tomorrow_date - timedelta(days=1)
-
-    def total_row(day_slots):
-        value = f"{sum(day_slots) / 2:g}".replace(".", ",") + " год"
-        return ("total", "Без світла за добу: ", value)
+    if not any(tomorrow):
+        return create_schedule_image(slots, info, viber=viber)
+    date = datetime.fromisoformat(preview["date"]).date()
+    message = create_message(date, tomorrow, None, False, now=now)
+    tomorrow_info, _ = split_schedule_caption(message)
+    if not any(slots):
+        return create_schedule_image(tomorrow, tomorrow_info, viber=viber)
 
     today_info = list(info)
     if not any(kind == "total" for kind, _, _ in today_info):
-        today_info.append(total_row(slots))
-    day_rows = (
-        (today_date, slots, today_info),
-        (tomorrow_date, tomorrow_slots, [total_row(tomorrow_slots)]),
-    )
-    cropped = []
-    for day, day_slots, day_info in day_rows:
-        with Image.open(BytesIO(create_schedule_image(day_slots, day_info))) as rendered:
-            # Remove the unused outer vertical space while keeping the
-            # precisely aligned 24-hour cells and all information rows.
-            bottom = 220 + (len(day_info) - 1) * 62 + 33
-            cropped.append((day, rendered.crop((0, 42, 1200, bottom))))
-
-    header_height = 64
-    top_margin, bottom_margin = 20, 26
-    section_gap = 30
-    height = top_margin + sum(header_height + part.height for _, part in cropped) + section_gap + bottom_margin
-    canvas = Image.new("RGB", (1200, height), "#172532")
-    draw = ImageDraw.Draw(canvas)
-    try:
-        date_font = ImageFont.truetype("DejaVuSans.ttf", 38)
-    except OSError:
-        date_font = ImageFont.truetype("arial.ttf", 38)
-    y = top_margin
-    for index, (day, part) in enumerate(cropped):
-        if index:
-            draw.line((100, y + section_gap // 2, 1094, y + section_gap // 2), fill="#405365", width=2)
-            y += section_gap
-        draw.text((100, y + 6), f"{day:%d.%m.%y}", font=date_font, fill="#e1e7ed", anchor="lt")
-        y += header_height
-        canvas.paste(part, (0, y))
-        y += part.height
-    output = BytesIO()
-    canvas.save(output, format="PNG")
-    return output.getvalue()
+        value = f"{sum(slots) / 2:g}".replace(".", ",") + " год"
+        today_info.append(("total", "Без світла за добу: ", value))
+    rows = [(date - timedelta(days=1), slots, today_info), (date, tomorrow, tomorrow_info)]
+    return encode(render_pair(rows), viber=viber)
 
 
 def join_schedule_caption(lines):
@@ -656,21 +587,13 @@ def telegram_share_markup(group):
     }]]}
 
 
-def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None, reply_markup=None):
+def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None, reply_markup=None, now=None):
     fallback_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     started = perf_counter()
     try:
-        info = []
-        caption_lines = []
-        for line in message.splitlines():
-            if line.startswith(("⏱", "⏳")):
-                label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
-                kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
-                info.append((kind, label + ": ", value))
-            else:
-                caption_lines.append(line)
+        info, caption_lines = split_schedule_caption(message)
         photo = (
-            create_dual_schedule_image(slots, info, dual_preview)
+            create_dual_schedule_image(slots, info, dual_preview, now=now)
             if dual_preview is not None else create_schedule_image(slots, info)
         )
         caption = join_schedule_caption(caption_lines)
@@ -758,40 +681,22 @@ def send_viber(message, token, sender_id):
         raise RuntimeError("Помилка запиту Viber") from None
 
 
-def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False, dual_preview=None):
+def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False, dual_preview=None, now=None):
     if not images_token:
         print("Viber: IMAGES_REPO_TOKEN відсутній; резервний текст")
         send_viber(message, token, sender_id)
         return False
 
-    from io import BytesIO
     from uuid import uuid4
     from base64 import b64encode
     from time import sleep
     started = perf_counter()
     try:
-        from PIL import Image
-        info, caption_lines = [], []
-        for line in message.splitlines():
-            if line.startswith(("⏱", "⏳")):
-                label, value = line[1:].lstrip("\ufe0f ").split(": ", 1)
-                kind = "total" if line.startswith("⏳") else ("restore" if "увімкнення" in label else "off")
-                info.append((kind, label + ": ", value))
-            else:
-                caption_lines.append(line)
-        image_bytes = (
-            create_dual_schedule_image(slots, info, dual_preview)
-            if dual_preview is not None else create_schedule_image(slots, info)
+        info, caption_lines = split_schedule_caption(message)
+        photo = (
+            create_dual_schedule_image(slots, info, dual_preview, now=now, viber=True)
+            if dual_preview is not None else create_schedule_image(slots, info, viber=True)
         )
-        with Image.open(BytesIO(image_bytes)) as original:
-            content = original.crop((100, 0, 1100, original.height)).resize(
-                (1130, round(original.height * 1130 / 1000)), Image.Resampling.LANCZOS
-            )
-            canvas = Image.new("RGB", (1200, content.height + 98), "#172532")
-            canvas.paste(content, (35, 49))
-            output = BytesIO()
-            canvas.save(output, format="JPEG", quality=95)
-        photo = output.getvalue()
         caption = join_schedule_caption(caption_lines)
         if len(photo) > 1000000 or len(caption) > 768:
             raise ValueError("Перевищено ліміт Viber")
@@ -1502,10 +1407,10 @@ def main():
         sender = (
             (lambda text: send_viber_photo(
                 text, test_viber_token, test_viber_id, sample_slots, images_token,
-                test=True, dual_preview=preview
+                test=True, dual_preview=preview, now=sample_now
             )) if viber_test else
             (lambda text: send_telegram_photo(
-                text, token, test_chat, sample_slots, source="official", dual_preview=preview
+                text, token, test_chat, sample_slots, source="official", dual_preview=preview, now=sample_now
             ))
         )
         delivery = []
@@ -1750,7 +1655,7 @@ def main():
                     button_kwargs = {"reply_markup": telegram_share_markup(group)} if day == "tomorrow" else {}
                     if want_image:
                         schedule_sender = lambda text: send_telegram_photo(
-                            text, token, chat_id, slots, source=source, dual_preview=dual_preview,
+                            text, token, chat_id, slots, source=source, dual_preview=dual_preview, now=now,
                             **button_kwargs
                         )
                     else:
@@ -1761,11 +1666,11 @@ def main():
                     if name == "Тестовий Viber":
                         schedule_sender = lambda text: send_viber_photo(
                             text, test_viber_token, test_viber_id, slots, images_token,
-                            test=True, dual_preview=dual_preview
+                            test=True, dual_preview=dual_preview, now=now
                         )
                     elif name == "Viber":
                         schedule_sender = lambda text: send_viber_photo(
-                            text, viber_token, viber_id, slots, images_token, dual_preview=dual_preview
+                            text, viber_token, viber_id, slots, images_token, dual_preview=dual_preview, now=now
                         )
                 if test_mode and group != DEFAULT_GROUP:
                     message = "🧪 " + test_label + "\n\n" + message
