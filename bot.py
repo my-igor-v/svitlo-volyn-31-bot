@@ -1389,6 +1389,27 @@ def main():
             publish(message, None if dry_run else sender)
         return
 
+    if args.mode in ("test-today", "test-viber-today"):
+        # Fixed preview before the next outage, isolated from live data and history.
+        sample_now = datetime(2026, 12, 24, 14, 10, tzinfo=KYIV)
+        sample_slots = [int(10 <= i < 14 or 31 <= i < 36) for i in range(48)]
+        message = create_message(sample_now.date(), sample_slots, None, changed=False, now=sample_now)
+        message = "🧪 " + test_label + "\n\n" + message
+        sender = (
+            (lambda text: send_viber_photo(
+                text, test_viber_token, test_viber_id, sample_slots, images_token,
+                test=True, now=sample_now
+            )) if viber_test else
+            (lambda text: send_telegram_photo(
+                text, token, test_chat, sample_slots, source="official", now=sample_now
+            ))
+        )
+        delivery = []
+        publish(message, None if dry_run else sender, on_result=delivery.append)
+        if not dry_run and (not delivery or delivery[0] is not True):
+            raise SystemExit("Тест: одиночне зображення не підтверджено; перевір резервний текст")
+        return
+
     if test_mode and mode == "dual":
         # Isolated fixed sample, clearly marked as TEST. Does not access the
         # schedule APIs, production history, admin alerts or live channels.
