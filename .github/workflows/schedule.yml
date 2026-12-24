@@ -1,4 +1,5 @@
 name: Svitlo Volyn
+run-name: Svitlo Volyn | ${{ github.event.inputs.mode }} | ${{ github.ref_name }}
 on:
   workflow_dispatch:
     inputs:
@@ -43,7 +44,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    if: github.ref == 'refs/heads/preview-schedule-design' && (inputs.mode == 'check' || startsWith(inputs.mode, 'test-'))
+    if: >-
+      github.ref == 'refs/heads/preview-schedule-design' &&
+      contains(
+        fromJSON('["check","test-today","test-tomorrow","test-both","test-viber-today","test-viber-tomorrow","test-viber-both","test-reminder","test-viber-reminder","test-restore-reminder","test-viber-restore-reminder","test-emergency","test-viber-emergency","test-dual","test-viber-dual"]'),
+        github.event.inputs.mode
+      )
     runs-on: ubuntu-latest
     # Один runner, один запит до Лапки та два незалежні кроки.
     # Кожна група має ліміт 5 хв, спільний ліміт враховує підготовку.
