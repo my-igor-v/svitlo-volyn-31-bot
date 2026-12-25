@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 import bot
+import ci_control
 import schedule_image
 
 
@@ -45,7 +46,32 @@ class ImageTests(unittest.TestCase):
                     with self.subTest(group=group, mode=arg), patch.dict(os.environ, env, clear=True):
                         self.run_mode(group, arg, mode, viber)
 
-    def run_mode(self, group, arg, mode, viber):
+    def test_control_samples(self):
+        for group in bot.SUPPORTED_GROUPS:
+            for arg in sorted(bot.CONTROL_MODES):
+                env = control_env(arg, group)
+                viber = arg.startswith("test-viber-")
+                mode = arg.removeprefix("test-viber-" if viber else "test-")
+                with self.subTest(group=group, mode=arg), patch.dict(os.environ, env, clear=True):
+                    self.run_mode(group, arg, mode, viber, control=True)
+
+    def test_control_guards(self):
+        for override in (dict(GITHUB_REF="refs/heads/main"), dict(GITHUB_RUN_ATTEMPT="2"),
+                         dict(GITHUB_EVENT_NAME="push"), dict(RUN_GROUP="auto"),
+                         dict(ROUTE_DISTINCT="false"), dict(RUN_MODE="normal"), dict(RUN_MODE="check"), dict(RUN_MODE="test-both"),
+                         dict(TELEGRAM_TEST_CHAT_ID=str(bot.CHANNEL)), dict(TELEGRAM_BOT_TOKEN=""),
+                         dict(RUN_MODE="test-viber-today", ROUTE_DISTINCT="false"),
+                         dict(RUN_MODE="test-viber-dual", IMAGES_REPO_TOKEN="")):
+            with self.subTest(override=override), self.assertRaises(SystemExit):
+                ci_control.configuration({**control_env("test-today", "3.1"), **override})
+
+    def test_control_workers(self):
+        for mode in ("test-reminder", "test-viber-reminder"):
+            with (patch.dict(os.environ, control_env(mode, "3.1"), clear=False),
+                  patch.object(ci_control, "sample", offline_sample)):
+                ci_control.main()
+
+    def run_mode(self, group, arg, mode, viber, control=False):
         def monitor(now, group):
             days = [(now.date() + timedelta(days=i)).isoformat() for i in (0, 1)]
             data = {day: dict(source="official", slots=[0, 1] * 24, updated=now.isoformat()) for day in days}
@@ -57,6 +83,8 @@ class ImageTests(unittest.TestCase):
         def request(method, url, **kw):
             if method.lower() == "put":
                 self.assertTrue(viber and "/contents/test-" in url)
+                self.assertNotIn("sha", kw["json"])
+                self.assertRegex(url, r"/contents/test-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}[.]jpg$")
                 photos.append(b64decode(kw["json"]["content"]))
                 return Mock(status_code=201)
             if method.lower() == "get":
@@ -84,7 +112,14 @@ class ImageTests(unittest.TestCase):
             patch("official_source.get_official_monitor", side_effect=monitor),
             redirect_stdout(StringIO()),
         ):
-            bot.main()
+            if control:
+                with (patch("bot.load_state", side_effect=AssertionError),
+                      patch("bot.get_data", side_effect=AssertionError),
+                      patch("official_source.get_official_monitor", side_effect=AssertionError)):
+                    _, selected, queue, credentials = ci_control.configuration(os.environ)
+                    self.assertEqual(ci_control.sample(selected, queue, credentials), "confirmed")
+            else:
+                bot.main()
         self.assertEqual(len(posts), 2 if mode in ("both", "emergency") else 1)
         expected = len(posts) if mode in ("today", "tomorrow", "both", "dual") else 0
         self.assertEqual(len(photos), expected)
@@ -93,3 +128,22 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(image.format, "JPEG" if viber else "PNG")
                 height = (875 if viber else 688) if mode == "dual" else (550 if viber else 400)
                 self.assertEqual(image.size, (1200, height))
+
+
+def control_env(mode, group):
+    return dict(GITHUB_REF="refs/heads/platform-resilience", GITHUB_EVENT_NAME="workflow_dispatch",
+                GITHUB_RUN_ATTEMPT="1", RUN_MODE=mode, RUN_GROUP=group,
+                TELEGRAM_BOT_TOKEN="mock", TELEGRAM_TEST_CHAT_ID="123",
+                VIBER_TEST_CHANNEL_TOKEN="mock-test", VIBER_TEST_SENDER_ID="tester",
+                ROUTE_DISTINCT="true", IMAGES_REPO_TOKEN="mock-images")
+
+
+def offline_sample(mode, group, credentials):
+    # Spawn imports this module afresh. Install the transport mock inside the child.
+    if any(os.getenv(key) for key in credentials):
+        raise AssertionError("inherited credentials")
+    with patch("requests.sessions.Session.request", return_value=Mock(
+            status_code=200, json=lambda: {"ok": True, "status": 0})) as request:
+        result = ci_control.sample(mode, group, credentials)
+        request.assert_called_once()
+        return result

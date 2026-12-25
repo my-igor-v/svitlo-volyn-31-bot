@@ -1359,7 +1359,13 @@ def main():
         print(f"Час виконання: {monotonic() - started:.2f} с", flush=True)
 
 
-def run_group(started):
+CONTROL_MODES = {
+    prefix + mode for prefix in ("test-", "test-viber-")
+    for mode in ("today", "dual", "reminder", "restore-reminder", "emergency")
+}
+
+
+def run_group(started, *, control_args=None):
     api_key = os.environ.get("LAPKA_API_KEY")
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
@@ -1370,7 +1376,11 @@ def run_group(started):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--group", choices=SUPPORTED_GROUPS, default=DEFAULT_GROUP)
     parser.add_argument("--mode", choices=("normal", "check", "today", "tomorrow", "both", "test-today", "test-tomorrow", "test-both", "test-viber-today", "test-viber-tomorrow", "test-viber-both", "test-reminder", "test-viber-reminder", "test-restore-reminder", "test-viber-restore-reminder", "test-emergency", "test-viber-emergency", "test-dual", "test-viber-dual"), default="normal")
-    args = parser.parse_args()
+    args = parser.parse_args(control_args)
+    sample_single = control_args is not None and args.mode in ("test-today", "test-viber-today")
+    if control_args is not None and (args.fetch_lapka is not None or args.dry_run or
+            args.mode not in CONTROL_MODES):
+        raise SystemExit("Недозволений контрольний режим")
     if args.fetch_lapka is not None:
         save_lapka_snapshot(api_key, args.fetch_lapka)
         return
@@ -1462,7 +1472,7 @@ def run_group(started):
             publish(message, None if dry_run else sender)
         return
 
-    if test_mode and mode == "dual":
+    if test_mode and (mode == "dual" or sample_single):
         # Isolated fixed sample, clearly marked as TEST. Does not access the
         # schedule APIs, production history, admin alerts or live channels.
         sample_now = datetime(2026, 12, 16, 21, 44, tzinfo=KYIV)
@@ -1476,7 +1486,11 @@ def run_group(started):
             sample_now.date(), sample_slots, "21:41", changed=True,
             now=sample_now, previous_slots=old_slots
         )
-        message = "🧪 " + test_label + "\n\n" + append_verified_preview(message, preview)
+        if sample_single:
+            preview = None
+        else:
+            message = append_verified_preview(message, preview)
+        message = "🧪 " + test_label + "\n\n" + message
         sender = (
             (lambda text: send_viber_photo(
                 text, test_viber_token, test_viber_id, sample_slots, images_token,
@@ -1490,8 +1504,11 @@ def run_group(started):
         publish(message, None if dry_run else sender, on_result=delivery.append)
         if not dry_run:
             if not delivery or delivery[0] != Result.SENT_PHOTO:
+                if sample_single:
+                    raise SystemExit("Тест: одиночне зображення не підтверджено")
                 raise SystemExit("Тест: подвійне зображення не підтверджено; перевір резервний текст")
-            print("Тест: подвійне зображення підтверджено")
+            print("Тест: одиночне зображення підтверджено" if sample_single else
+                  "Тест: подвійне зображення підтверджено")
         return
 
     try:
