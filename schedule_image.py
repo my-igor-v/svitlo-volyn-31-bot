@@ -55,14 +55,15 @@ def render_day(slots, info):
     mask = Image.new("L", (68*S, 104*S))
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, mask.width-1, mask.height-1), 14*S, fill=255)
     colors = (ON, OFF)
+    hour_font = ImageFont.truetype(str(Path(__file__).with_name("fonts") / "Montserrat-SemiBold.ttf"), 40 * S)
     for hour in range(24):
         x = round(167 + hour * 1768 / 23)
         first, second = slots[2*hour:2*hour+2]
         cell = Image.new("RGB", mask.size, colors[first])
         cell.paste(colors[second], (34*S, 0, mask.width, mask.height))
         image.paste(cell, (x*S, 156*S), mask)
-        lettering(image, f"{hour:02d}", x+34, 310, 40, MUTED,
-                  39 if 1 in divmod(hour, 10) else 45, center=True)
+        # Keep native glyph widths so narrow pairs such as 11 are never stretched.
+        draw.text(((x+34)*S, 310*S), f"{hour:02d}", font=hour_font, fill=MUTED, anchor="ms")
 
     if info:
         total_only = len(info) == 1 and info[0][0] == "total"
