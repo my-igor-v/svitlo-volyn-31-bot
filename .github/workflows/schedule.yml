@@ -113,15 +113,4 @@ jobs:
       - name: Save publication history
         timeout-minutes: 2
         if: ${{ always() && !startsWith(inputs.mode, 'test-') && inputs.mode != 'check' && steps.dependencies.outcome == 'success' }}
-        run: |
-          for file in state.json state_5_1.json; do
-            if [ -f "$file" ]; then
-              git add "$file"
-            fi
-          done
-          if ! git diff --cached --quiet; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Update publication history"
-            git push
-          fi
+        run: timeout --kill-after=3s 90s python -u state_sync.py

@@ -191,6 +191,23 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
 
 
+def validate_update(before, state):
+    blocked = validate_state(before, allow_partial=True)
+    require(validate_state(state, allow_partial=True) == blocked, "зміна доступності історії")
+    if "Viber" in blocked:
+        require(encode(before["_viber"]) == encode(state["_viber"]), "ізольований Viber")
+    if "Telegram" in blocked:
+        def protected(data):
+            return {k: v for k, v in data.items() if k not in ("_viber", "_official")}
+        require(encode(protected(before)) == encode(protected(state)), "ізольований Telegram")
+    require(before.get("_official", {}).keys() <= state.get("_official", {}).keys(), "втрата кешу")
+    for old, new in ((before, state), (before.get("_viber"), state.get("_viber"))):
+        if isinstance(old, dict):
+            require(isinstance(new, dict) and old.keys() <= new.keys() | {
+                "_delivery_pending", "_delivery_limits", "_monitor_watchdog", "_lapka_watchdog"
+            }, "втрата історії")
+
+
 def save_checkpoint(state, path):
     temporary = None
     try:
@@ -198,20 +215,7 @@ def save_checkpoint(state, path):
         if original is None:
             original = path.read_bytes()
         before = decode(original)
-        blocked = validate_state(before, allow_partial=True)
-        require(validate_state(state, allow_partial=True) == blocked, "зміна доступності історії")
-        if "Viber" in blocked:
-            require(encode(before["_viber"]) == encode(state["_viber"]), "ізольований Viber")
-        if "Telegram" in blocked:
-            def protected(data):
-                return {k: v for k, v in data.items() if k not in ("_viber", "_official")}
-            require(encode(protected(before)) == encode(protected(state)), "ізольований Telegram")
-        require(before.get("_official", {}).keys() <= state.get("_official", {}).keys(), "втрата кешу")
-        for old, new in ((before, state), (before.get("_viber"), state.get("_viber"))):
-            if isinstance(old, dict):
-                require(isinstance(new, dict) and old.keys() <= new.keys() | {
-                    "_delivery_pending", "_delivery_limits", "_monitor_watchdog", "_lapka_watchdog"
-                }, "втрата історії")
+        validate_update(before, state)
         payload = encode(state)
         with NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as out:
             temporary = Path(out.name)
