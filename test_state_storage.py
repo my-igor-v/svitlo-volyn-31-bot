@@ -23,6 +23,27 @@ class StorageTests(unittest.TestCase):
     def write(self, data):
         self.path.write_text(json.dumps(data), encoding="utf8")
 
+    def test_optional_delivery_method_validation(self):
+        record = {"sent_at": DAY+"T09:00:00+02:00", "slots": [0]*48}
+        state = {DAY: [0]*48, "_schedule_publications": {DAY: record}, "_viber": {"_emergency": False}}
+        validate_state(state)
+        for value in ("SENT_PHOTO", "SENT_TEXT", "SENT_FALLBACK"):
+            record["delivery_method"] = value
+            validate_state(state)
+        for value in (False, [], None, "UNKNOWN", "FAILED", "DEFERRED", "SKIPPED"):
+            record["delivery_method"] = value
+            with self.assertRaises(StateError):
+                validate_state(state)
+            self.assertEqual(set(validate_state(state, allow_partial=True)), {"Telegram"})
+        record["delivery_method"] = "SENT_TEXT"
+        state["_viber"]["_emergency_method"] = "SENT_PHOTO"
+        self.assertEqual(set(validate_state(state, allow_partial=True)), {"Viber"})
+        state["_viber"].pop("_emergency_method")
+        state["_reminders"] = {DAY+"T10:30": dict(status="suppressed", at=record["sent_at"],
+                                                   delivery_method="SENT_TEXT")}
+        with self.assertRaises(StateError):
+            validate_state(state)
+
     def test_real_copies(self):
         for name in ("state.json", "state_5_1.json"):
             with self.subTest(name=name):

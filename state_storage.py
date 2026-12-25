@@ -60,7 +60,17 @@ PLATFORM_EVENTS = {f"{key}-{phase}" for key in PLATFORM_KEYS for phase in ("up",
 PLATFORM_ISSUES = ("network", "rate", "token", "target", "config")
 
 
+DELIVERY_METHODS = ("SENT_PHOTO", "SENT_TEXT", "SENT_FALLBACK")
+
+
 def validate_shared(state):
+    for event, receipt in mapping(state.get("_admin_methods", {}), "_admin_methods").items():
+        require(event.startswith("admin:") and event[6:] in (
+            "monitor", "monitor-recovery", "lapka", "lapka-recovery", *PLATFORM_EVENTS), "_admin_methods")
+        mapping(receipt, "_admin_methods")
+        require(receipt.get("delivery_method") == "SENT_TEXT", "delivery_method")
+        require(receipt.get("via") in ("telegram", "viber"), "via")
+        epoch(receipt.get("at"))
     for key, item in mapping(state.get("_platform_watchdog", {}), "_platform_watchdog").items():
         require(key in PLATFORM_KEYS, "_platform_watchdog")
         mapping(item, key)
@@ -137,11 +147,16 @@ def validate_platform(history):
             dates.add(key)
     if "_emergency" in history:
         require(type(history["_emergency"]) is bool, "_emergency")
+    if "_emergency_method" in history:
+        require("_emergency" in history and history["_emergency_method"] == "SENT_TEXT", "_emergency_method")
     for key, record in mapping(history.get("_schedule_publications", {}), "_schedule_publications").items():
         day(key)
         require(key in dates, "відсутній графік публікації")
         mapping(record, "_schedule_publications")
         timestamp(record.get("sent_at"))
+        if "delivery_method" in record:
+            require(record["delivery_method"] in DELIVERY_METHODS, "delivery_method")
+            require("dual_preview" not in record or record["delivery_method"] == "SENT_PHOTO", "dual_preview")
         slots(record.get("slots"))
         if "dual_preview" in record:
             preview = mapping(record["dual_preview"], "dual_preview")
@@ -153,6 +168,8 @@ def validate_platform(history):
             mapping(record, field)
             require(record.get("status") in ("sent", "suppressed"), field)
             timestamp(record.get("at"))
+            if "delivery_method" in record:
+                require(record["status"] == "sent" and record["delivery_method"] == "SENT_TEXT", "delivery_method")
     validate_delivery(history)
     require(dates or "_emergency" in history or history.get("_delivery_pending") or history.get("_delivery_limits")
             or history.get("_reminders") or history.get("_restore_reminders"), "порожня платформа")

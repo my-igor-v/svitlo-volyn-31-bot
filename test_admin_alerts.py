@@ -74,6 +74,11 @@ class AlertTests(unittest.TestCase):
         self.assertFalse(bot.monitor_watchdog(self.state, self.start+timedelta(hours=1), 0, {}, self.persist))
         self.assertIs(self.io.call_args.args[0], admin.send_private_viber)
         self.assertNotIn("_monitor_watchdog", self.state)
+        for event in ("admin:monitor", "admin:monitor-recovery"):
+            receipt = self.state["_admin_methods"][event]
+            self.assertEqual(receipt["delivery_method"], "SENT_TEXT")
+            self.assertEqual(receipt["via"], "viber")
+        validate_state(self.state)
 
     def test_lapka_intervals(self):
         for elapsed, calls in ((0, 0), (599, 0), (600, 1), (11399, 1), (11400, 2)):
@@ -86,6 +91,7 @@ class AlertTests(unittest.TestCase):
     def test_unknown_delayed_fallback(self):
         self.io.side_effect = [DeliveryError("secret-detail", Result.UNKNOWN), Result.SENT_TEXT]
         self.observe(vb="token")
+        self.assertNotIn("_admin_methods", self.state)
         self.seconds = 599
         self.observe(vb="token")
         self.assertEqual(self.io.call_count, 1)
@@ -179,6 +185,7 @@ class AlertTests(unittest.TestCase):
         remote["_viber"]["_emergency"] = True
         merged = state_sync.merge_state(base, self.state, remote)
         self.assertEqual(merged["_platform_watchdog"], self.state["_platform_watchdog"])
+        self.assertEqual(merged["_admin_methods"], self.state["_admin_methods"])
         self.assertTrue(merged["_viber"]["_emergency"])
         merged["_platform_watchdog"]["telegram"]["failures"] = False
         with self.assertRaises(StateError):

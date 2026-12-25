@@ -228,6 +228,33 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.git(self.origin, "show", "main:bot.py"), b"remote code")
         self.assertEqual(self.git(self.origin, "rev-list", "--count", "main"), b"3")
 
+    def test_methods_survive_backup_merge_and_recovery(self):
+        expected = {}
+        for name in h.FILES:
+            state = git_tests.initial()
+            for history, method in ((state, "SENT_PHOTO"), (state["_viber"], "SENT_FALLBACK")):
+                git_tests.publish(history)
+                history["_schedule_publications"][git_tests.DAY]["delivery_method"] = method
+                history.update(_emergency=True, _emergency_method="SENT_TEXT")
+                for key in ("_reminders", "_restore_reminders"):
+                    history[key] = {git_tests.DAY+"T10:30": dict(status="sent",
+                        at=git_tests.DAY+"T10:15:00+02:00", delivery_method="SENT_TEXT")}
+            state["_admin_methods"] = {"admin:lapka-recovery": dict(
+                via="viber", delivery_method="SENT_TEXT", at=100)}
+            self.write(self.repo, name, state)
+            expected[name] = state
+        raw = archive(self.backup())
+        for name in h.FILES:
+            self.write(self.repo, name, git_tests.initial())
+        self.write(self.peer, git_tests.FIRST, dict(git_tests.initial(), extra=True))
+        self.git(self.peer, "commit", "-am", "independent metadata")
+        self.git(self.peer, "push", "origin", "main")
+        expected[git_tests.FIRST]["extra"] = True
+        for _ in range(2):
+            self.assertTrue(h.recover(self.client, api_for(raw), context()))
+            for name in h.FILES:
+                self.assertEqual(self.remote(name), expected[name])
+
     def test_reject_tampering(self):
         files = self.backup()
         for field, value in (("branch", "test"), ("run", 100), ("mode", "test-today"),

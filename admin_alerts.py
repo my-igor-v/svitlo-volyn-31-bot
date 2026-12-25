@@ -154,7 +154,11 @@ class Router:
             raise DeliveryError("no private route")
 
         try:
-            policy.run(policy.root, event, version, deliver)
+            result = policy.run(policy.root, event, version, deliver)
+            # The caller checkpoints this together with the watchdog transition.
+            # Keep the confirmation even when recovery clears the incident.
+            receipt = policy.root.setdefault("_admin_methods", {}).setdefault(event, {})
+            receipt.update(delivery_method=str(result), via=self.last, at=policy.clock())
         except StateError:
             raise
         except DeliveryError as error:

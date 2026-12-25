@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import requests
 
-from state_storage import PLATFORM_EVENTS, PLATFORM_ISSUES, decode, encode, validate_update
+from state_storage import DELIVERY_METHODS, PLATFORM_EVENTS, PLATFORM_ISSUES, decode, encode, validate_update
 from state_sync import BRANCH, FILES, MODES, WORKFLOW, Sync, SyncError, production_context, same
 
 # Last change to schedule.yml on main before history-v1. Subsequent state-only
@@ -22,7 +22,7 @@ NAME = "publication-history-v1"
 LIMIT = 4 * 1024 * 1024
 TITLES = {f"history-v1 {BRANCH} {mode}": mode for mode in MODES}
 # Only structured fields of the bot may cross the artifact boundary.
-FIELDS = set("""_official _viber _emergency _reminders _restore_reminders _schedule_publications
+FIELDS = set("""delivery_method _emergency_method _admin_methods _official _viber _emergency _reminders _restore_reminders _schedule_publications
 _delivery_limits _delivery_pending _monitor_watchdog _lapka_watchdog slots date source updated
 off_minutes sent_at dual_preview status at telegram admin viber version attempts next expires
 since last_alert_at recovered_at last_recovery_attempt_at reported_via emergency""".split())
@@ -46,7 +46,7 @@ def allowed(value):
     if type(value) is list:
         return len(value) == 48 and all(type(x) is int and x in (0, 1) for x in value)
     if isinstance(value, str):
-        return value in ("sent", "suppressed", "telegram", "viber", "github", "official", *PLATFORM_ISSUES) or bool(STAMP.fullmatch(value))
+        return value in (*DELIVERY_METHODS, "sent", "suppressed", "telegram", "viber", "github", "official", *PLATFORM_ISSUES) or bool(STAMP.fullmatch(value))
     return value is None or type(value) in (int, float, bool)
 
 

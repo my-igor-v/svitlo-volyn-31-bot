@@ -68,6 +68,8 @@ class ResilienceTests(unittest.TestCase):
             if payload.get("chat_id") == "123":
                 platform = "admin"
             calls.append((platform, method, payload))
+            if bad == "tg-photo" and url.endswith("/sendPhoto"):
+                return Mock(status_code=400, json=lambda: {"ok": False, "description": "invalid photo"})
             if platform == bad:
                 if isinstance(failure, Exception):
                     raise failure
@@ -105,7 +107,7 @@ class ResilienceTests(unittest.TestCase):
             self.assertEqual(method.lower(), "post")
             if platform == "vb":
                 self.assertEqual(payload["from"], "one" if group == "3.1" else "two")
-                self.assertEqual(payload["type"], "text")
+                self.assertEqual(payload["type"], "picture" if event == "photo" and env.get("IMAGES_REPO_TOKEN") else "text")
             elif platform == "tg":
                 self.assertEqual(payload["chat_id"], bot.CHANNEL if group == "3.1" else -100123456)
         return code, [item[0] for item in calls]
@@ -126,6 +128,8 @@ class ResilienceTests(unittest.TestCase):
             self.assertIn(DAY, histories[good]["_schedule_publications"])
             self.assertNotIn(DAY, histories[bad])
             self.assertNotIn("_emergency", histories[bad])
+            self.assertNotIn("_emergency_method", histories[bad])
+            self.assertNotIn(DAY, histories[bad].get("_schedule_publications", {}))
         with patch.object(Clock, "offset", 601):
             self.assertEqual(self.cycle(group, state, ENV), (0, [bad, bad]))
         self.assertEqual(self.cycle(group, state, ENV), (0, []))
@@ -193,11 +197,40 @@ class ResilienceTests(unittest.TestCase):
                     with self.subTest(group=group, bad=bad, failure=failure):
                         self.check_partial(group, bad, ENV, failure)
 
+    def test_delivery_methods(self):
+        for group in bot.SUPPORTED_GROUPS:
+            state = {}
+            self.assertEqual(self.cycle(group, state, ENV), (0, ["tg", "tg", "vb", "vb"]))
+            for history in (state, state["_viber"]):
+                self.assertEqual(history["_emergency_method"], "SENT_TEXT")
+                self.assertEqual(history["_schedule_publications"][DAY]["delivery_method"], "SENT_TEXT")
+            self.assertEqual(self.cycle(group, state, ENV), (0, []))
+            for event, slot, key in (("start", 21, "_reminders"), ("restore", 20, "_restore_reminders")):
+                slots = [int(i == slot) for i in range(48)]
+                state = {DAY: slots, "_viber": {DAY: slots}}
+                self.assertEqual(self.cycle(group, state, ENV, event=event), (0, ["tg", "vb"]))
+                for history in (state, state["_viber"]):
+                    self.assertNotIn("_emergency_method", history)
+                    self.assertEqual(next(iter(history[key].values()))["delivery_method"], "SENT_TEXT")
+                self.assertEqual(self.cycle(group, state, ENV, event=event), (0, []))
+
+    def test_confirmed_media_methods(self):
+        for group in bot.SUPPORTED_GROUPS:
+            state = {}
+            with (patch("bot.requests.put", return_value=Mock(status_code=201)),
+                  patch("bot.requests.get", return_value=Mock(status_code=200, content=b"mock"))):
+                self.assertEqual(self.cycle(group, state, dict(ENV, IMAGES_REPO_TOKEN="mock"),
+                                            bad="tg-photo", event="photo"), (0, ["tg", "tg", "vb"]))
+            self.assertEqual(state["_schedule_publications"][DAY]["delivery_method"], "SENT_FALLBACK")
+            self.assertEqual(state["_viber"]["_schedule_publications"][DAY]["delivery_method"], "SENT_PHOTO")
+            self.assertEqual(self.cycle(group, state, ENV, event="photo"), (0, []))
+
     def test_no_images_token(self):
         for group in bot.SUPPORTED_GROUPS:
             state = {}
             self.assertEqual(self.cycle(group, state, ENV, event="photo"), (0, ["tg", "vb"]))
-            self.assertIn(DAY, state["_viber"]["_schedule_publications"])
+            self.assertEqual(state["_schedule_publications"][DAY]["delivery_method"], "SENT_PHOTO")
+            self.assertEqual(state["_viber"]["_schedule_publications"][DAY]["delivery_method"], "SENT_FALLBACK")
             self.assertEqual(self.cycle(group, state, ENV, event="photo"), (0, []))
 
     def test_reminders(self):

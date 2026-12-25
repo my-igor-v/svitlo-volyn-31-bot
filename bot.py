@@ -771,10 +771,14 @@ def prune_reminder_history(history, now):
                 del entries[key]
 
 
-def remember_schedule_publication(history, date_key, slots, now, *, dual_preview=None):
+def remember_schedule_publication(history, date_key, slots, now, *, dual_preview=None, delivery_method=None):
     # Called only after a production channel has acknowledged the full schedule.
     publication = dict(history.get("_schedule_publications", {}).get(date_key, {}))
     publication.update(sent_at=now.isoformat(), slots=list(slots))
+    if delivery_method is not None:
+        publication["delivery_method"] = str(delivery_method)
+    else:
+        publication.pop("delivery_method", None)
     previous_preview = publication.pop("dual_preview", {})
     if dual_preview is not None:
         # Only supplied after successful API acknowledgement of the dual image.
@@ -944,11 +948,13 @@ def check_reminders(schedules, history, sender, persist, now=None):
                 continue
 
             message = create_reminder(ceil(seconds / 60), start, end)
-            if publish(message, sender, policy=getattr(persist, "policy", None),
+            delivery = []
+            if publish(message, sender, on_result=delivery.append, policy=getattr(persist, "policy", None),
                        history=history, event=f"start:{key}", version=key, until=starts_at.timestamp()):
                 sent_at = now if now is not None else datetime.now(KYIV)
                 history.setdefault("_reminders", {})[key] = {
                     "status": "sent",
+                    "delivery_method": str(delivery[0]),
                     "at": sent_at.isoformat()
                 }
                 prune_reminder_history(history, sent_at)
@@ -985,11 +991,13 @@ def check_restore_reminders(schedules, history, sender, persist, now=None, *, te
             message = create_restore_reminder(
                 ceil(seconds / 60), end % 1440, telegram_html=telegram_html
             )
-            if publish(message, sender, policy=getattr(persist, "policy", None),
+            delivery = []
+            if publish(message, sender, on_result=delivery.append, policy=getattr(persist, "policy", None),
                        history=history, event=f"restore:{key}", version=key, until=ends_at.timestamp()):
                 sent_at = now if now is not None else datetime.now(KYIV)
                 history.setdefault("_restore_reminders", {})[key] = {
                     "status": "sent",
+                    "delivery_method": str(delivery[0]),
                     "at": sent_at.isoformat()
                 }
                 prune_reminder_history(history, sent_at)
@@ -1045,9 +1053,11 @@ def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
 
     message = create_emergency_message(emergency)
 
-    if publish(message, sender, policy=getattr(persist, "policy", None),
+    delivery = []
+    if publish(message, sender, on_result=delivery.append, policy=getattr(persist, "policy", None),
                history=state, event="emergency", version=emergency):
         state["_emergency"] = emergency
+        state["_emergency_method"] = str(delivery[0])
         persist()
 
 
@@ -1827,7 +1837,8 @@ def run_group(started):
                             else:
                                 print("Подвійне зображення не підтверджено; ранковий повтор за потреби")
                         remember_schedule_publication(
-                            history, key, slots, datetime.now(KYIV), dual_preview=confirmed_dual
+                            history, key, slots, datetime.now(KYIV), dual_preview=confirmed_dual,
+                            delivery_method=delivery[0]
                         )
                     persist()
 

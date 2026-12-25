@@ -12,7 +12,7 @@ from state_storage import StateError, decode, encode, validate_state, validate_u
 FILES = ("state.json", "state_5_1.json")
 BRANCH = "refs/heads/main"
 MISSING = object()
-RECORDS = {"_platform_watchdog", "_official", "_reminders", "_restore_reminders", "_delivery_pending",
+RECORDS = {"_admin_methods", "_platform_watchdog", "_official", "_reminders", "_restore_reminders", "_delivery_pending",
            "_delivery_limits", "_schedule_publications"}
 
 
@@ -101,8 +101,12 @@ def merge_platform(base, local, remote):
         put(result, day, selected.get("slots", MISSING))
         put(publications, day, selected.get("receipt", MISSING))
 
+    # The transition and its optional confirmation must come from one version.
+    emergency = ("_emergency", "_emergency_method")
+    versions = [{k: h[k] for k in emergency if k in h} for h in histories]
+    result.update(choose(*versions, "_emergency"))
     for key in keys(*histories):
-        if key in dates:
+        if key in dates or key in emergency:
             continue
         values = [h.get(key, MISSING) for h in histories]
         if key == "_schedule_publications":

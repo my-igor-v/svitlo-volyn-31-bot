@@ -62,6 +62,14 @@ class MergeTests(unittest.TestCase):
         with self.assertRaises(sync.SyncError):
             sync.merge_state(base, local, remote)
 
+    def test_conflicting_delivery_methods(self):
+        base, local, remote = initial(), initial(), initial()
+        for state, method in ((local, "SENT_PHOTO"), (remote, "SENT_FALLBACK")):
+            publish(state)
+            state["_schedule_publications"][DAY]["delivery_method"] = method
+        with self.assertRaises(sync.SyncError):
+            sync.merge_state(base, local, remote)
+
     def test_partial_f11(self):
         base = {"_emergency": "bad", "_viber": {"_emergency": False}}
         local, remote = deepcopy(base), deepcopy(base)
