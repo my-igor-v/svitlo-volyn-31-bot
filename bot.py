@@ -4,6 +4,7 @@ from copy import deepcopy
 from threading import Event, Lock
 from state_storage import StateError, read_state, save_checkpoint
 from delivery_worker import direct, run_platforms
+from admin_alerts import AdminIO, Router, diagnostic, observe
 from delivery import DeliveryError, Policy, Result, post, telegram_confirmed, viber_confirmed
 import os
 import json
@@ -1088,6 +1089,13 @@ def send_admin(message, token, chat_id):
 
 
 def send_monitor_watchdog(message, group=DEFAULT_GROUP, *, policy=None, event=None, version=None):
+    router = getattr(policy, "router", None)
+    if router is not None:
+        if group != DEFAULT_GROUP:
+            message = f"Група {group}\n\n{message}"
+        key = "_lapka_watchdog" if event.startswith("admin:lapka") else "_monitor_watchdog"
+        preferred = policy.root.get(key, {}).get("reported_via") if event.endswith("-recovery") else "telegram"
+        return router.notify(message, event, version, preferred)
     # Якщо задані окремі секрети адміністратора, попередження йде приватно.
     # Не використовуємо виробничий CHANNEL як запасну адресу.
     token = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip()
@@ -1144,11 +1152,11 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT
             print(message)
             if not send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
                                         event="admin:monitor-recovery", version=previous.get("since")):
-                print("Відновлення: службовий Telegram недоступний або не налаштований")
+                print("Відновлення: службову доставку не підтверджено")
                 # Залишаємо запис, щоб повторити повідомлення після відновлення Telegram.
                 if "admin:monitor-recovery" in state.get("_delivery_pending", {}):
                     return True
-                if previous.get("reported_via") == "telegram":
+                if previous.get("reported_via") in ("telegram", "viber"):
                     return False
         if previous:
             state.pop("_monitor_watchdog", None)
@@ -1185,7 +1193,8 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT
     delivered = send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
                                         event="admin:monitor", version=previous.get("since"))
     previous["last_alert_at"] = now.isoformat()
-    previous["reported_via"] = "telegram" if delivered else "github"
+    router = getattr(getattr(persist, "policy", None), "router", None)
+    previous["reported_via"] = (router.last if router else "telegram") if delivered else "github"
     state["_monitor_watchdog"] = previous
     persist()
     # Якщо службовий Telegram недоступний, GitHub повідомить про цей запуск.
@@ -1284,11 +1293,12 @@ def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
     delivered = send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
                                         event="admin:lapka", version=previous.get("since"))
     previous["last_alert_at"] = now.isoformat()
-    previous["reported_via"] = "telegram" if delivered else "github"
+    router = getattr(getattr(persist, "policy", None), "router", None)
+    previous["reported_via"] = (router.last if router else "telegram") if delivered else "github"
     state[key] = previous
     persist()
     if not delivered:
-        print("Лапка | Службовий Telegram недоступний; резервне сповіщення GitHub")
+        print("Лапка | Службову доставку не підтверджено; діагностика GitHub")
     return not delivered
 
 
@@ -1610,6 +1620,7 @@ def run_group(started):
             except (StateError, OSError, ValueError, AttributeError):
                 print("Не вдалося перевірити спільний ліміт Telegram")
                 limit = 0
+                peer_state = {}
             shared_admin = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip() == token
             cleanup = Policy(state, persist, lambda: datetime.now(KYIV).timestamp())
             if "Telegram" not in blocked:
@@ -1859,6 +1870,7 @@ def run_group(started):
         viber = deepcopy(state.get("_viber", {}))
 
         results = {}
+        policies = {}
 
         def handle(name, dispatch):
             begin = monotonic()
@@ -1898,25 +1910,65 @@ def run_group(started):
                 worker.deadline = min(worker.deadline, deadline)
             policy.deadline = getattr(worker, "deadline", deadline)
             results[name] = policy.results
+            policies[name.lower()] = policy
             if is_tg:
-                if mode == "normal":
-                    if monitor_watchdog(history, now, heartbeat_age, monitor_status, checkpoint, group):
-                        errors.append("Контроль монітора: немає свіжого стану; службовий Telegram недоступний")
-                    if lapka_watchdog(history, now, lapka_error, checkpoint, group):
-                        errors.append("Контроль Лапки: службовий Telegram недоступний")
-                if not token or production_chat is None:
-                    return
                 sender = lambda message: dispatch(send_telegram, message, token, production_chat)
             else:
                 sender = lambda message: dispatch(send_viber, message, viber_token, viber_id)
             process_channel(name, history, sender, checkpoint, dispatch)
 
-        if mode == "normal" and "Telegram" not in names and "Telegram" not in blocked:
-            names.append("Telegram")  # Private watchdog may still have its own credentials.
         if names and monotonic() >= deadline:
             errors.append("Вичерпано бюджет доставок черги")
         elif names:
             run_platforms(names, handle)
+
+        if mode == "normal":
+            observations = {name: policy.observation for name, policy in policies.items()}
+            if not token:
+                observations["telegram"] = "config"
+            elif production_chat is None:
+                observations["telegram"] = "channel_config"
+            if not viber_token or not viber_id:
+                observations["viber"] = "channel_config"
+            for name in blocked:
+                observations[name.lower()] = "isolated"
+
+            # Do not delay or spend the budget of a public delivery on private alerts.
+            if "Telegram" not in blocked:
+                io = AdminIO(deadline)
+                try:
+                    clock = lambda: datetime.now(KYIV).timestamp()
+                    router = Router(state, persist, clock, io, send_admin, limit)
+                    router.peer_limits = peer_state.get("_delivery_limits", {})
+                    persist.policy = router.policy
+                    if shared_admin and observations.get("telegram") in ("token", "rate"):
+                        router.unavailable.add("telegram")
+                    if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist, group):
+                        errors.append("Контроль монітора: службову доставку не підтверджено")
+                    if lapka_watchdog(state, now, lapka_error, persist, group):
+                        errors.append("Контроль Лапки: службову доставку не підтверджено")
+                    cycle = int(os.environ.get("GITHUB_RUN_ID") or clock())
+                    if observe(router, group, peer_state, observations,
+                               {"telegram": token, "viber": viber_token}, cycle):
+                        errors.append("Контроль платформ: службову доставку не підтверджено")
+                except StateError:
+                    raise
+                except Exception as error:
+                    errors.append(f"Контроль платформ: {type(error).__name__}")
+                finally:
+                    io.close()
+            monitor_ok = (heartbeat_age is not None and heartbeat_age <= MAX_AGE_SECONDS
+                          and all(entry.get("status") not in ("stale", "unknown")
+                                  for entry in monitor_status.values()))
+            diagnostic(f"{group} | Lapka: {'збій' if lapka_error else 'доступна'} | "
+                       f"Монітор: {'актуальний' if monitor_ok else 'немає актуального стану'}",
+                       "warning" if lapka_error or not monitor_ok else "notice")
+            for name in ("telegram", "viber"):
+                status = observations.get(name) or "без нових спроб"
+                diagnostic(f"{group} | {name}: {status}", "notice" if not observations.get(name)
+                           or status == "ok" else "warning")
+            if errors:
+                diagnostic(f"Група {group}: помилок {len(errors)}. Деталі у журналі запуску.", "error")
 
     received = len(schedules)
     expected = 1 if mode in ("today", "tomorrow") else 2

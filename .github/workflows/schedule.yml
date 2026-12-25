@@ -99,8 +99,11 @@ jobs:
           VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
           VIBER_TEST_SENDER_ID: ${{ secrets.VIBER_TEST_SENDER_ID }}
           IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
-          MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          # Keep the existing private Telegram route until the dedicated secrets are set.
+          MONITOR_ALERT_BOT_TOKEN: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN) || '' }}
+          MONITOR_ALERT_CHAT_ID: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_CHAT_ID || secrets.TELEGRAM_TEST_CHAT_ID) || '' }}
+          VIBER_ADMIN_CHANNEL_TOKEN: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_CHANNEL_TOKEN || '' }}
+          VIBER_ADMIN_SENDER_ID: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_SENDER_ID || '' }}
           TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
           VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
           VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
@@ -121,8 +124,11 @@ jobs:
           VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
           VIBER_TEST_SENDER_ID: ${{ secrets.VIBER_TEST_SENDER_ID }}
           IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
-          MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          # Keep the existing private Telegram route until the dedicated secrets are set.
+          MONITOR_ALERT_BOT_TOKEN: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN) || '' }}
+          MONITOR_ALERT_CHAT_ID: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_CHAT_ID || secrets.TELEGRAM_TEST_CHAT_ID) || '' }}
+          VIBER_ADMIN_CHANNEL_TOKEN: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_CHANNEL_TOKEN || '' }}
+          VIBER_ADMIN_SENDER_ID: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_SENDER_ID || '' }}
           TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
           VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
           VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}

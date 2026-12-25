@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import bot
 from state_storage import StateError, read_state, save_checkpoint, validate_state
-from test_platform_resilience import Clock, DAY, ENV
+from test_platform_resilience import FakeAdminIO, Clock, DAY, ENV
 
 
 class StorageTests(unittest.TestCase):
@@ -106,6 +106,7 @@ class StorageTests(unittest.TestCase):
             patch.dict(os.environ, ENV, clear=True),
             patch.object(sys, "argv", ["bot.py"]),
             patch("bot.datetime", Clock),
+            patch("bot.AdminIO", FakeAdminIO),
             patch("bot.group_state_file", side_effect=lambda group: self.path.parent/group if group=="5.1" else self.path),
             patch("bot.get_data", return_value={}),
             patch("bot.validate_lapka_data", return_value=({}, {"hasEmergency": True}, {})),

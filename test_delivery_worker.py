@@ -14,7 +14,7 @@ from unittest.mock import patch
 import bot
 from delivery import DeliveryError, Result
 from delivery_worker import Worker
-from test_platform_resilience import ENV
+from test_platform_resilience import FakeAdminIO, ENV
 
 
 def simulated_send(message, token, destination, **kwargs):
@@ -68,6 +68,7 @@ class WorkerTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, env),
                 patch.object(sys, "argv", ["bot.py", "--group", group]),
+                patch("bot.AdminIO", FakeAdminIO),
                 patch("bot.group_state_file", side_effect=lambda g: root / (g + ".json")),
                 patch("bot.save_state", side_effect=record),
                 patch("bot.get_data", return_value={}),

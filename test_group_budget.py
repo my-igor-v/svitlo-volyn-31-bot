@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import bot
 import delivery
-from test_platform_resilience import Clock, DAY, ENV
+from test_platform_resilience import FakeAdminIO, Clock, DAY, ENV
 
 
 def snapshot(age):
@@ -58,6 +58,7 @@ class GroupBudgetTests(unittest.TestCase):
                 patch("bot.extract_lapka_queue", return_value={}),
                 patch("bot.validate_lapka_data", return_value=({}, {"hasEmergency": True}, {})),
                 patch("official_source.get_official_monitor", side_effect=monitor) as check,
+                patch("bot.AdminIO", FakeAdminIO),
                 patch("bot.load_state", side_effect=lambda path: {}),
                 patch("bot.save_state") as save,
                 patch("bot.run_platforms", side_effect=lambda names, handle: [

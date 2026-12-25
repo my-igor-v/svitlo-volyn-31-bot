@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import requests
 
-from state_storage import decode, encode, validate_update
+from state_storage import PLATFORM_EVENTS, PLATFORM_ISSUES, decode, encode, validate_update
 from state_sync import BRANCH, FILES, MODES, WORKFLOW, Sync, SyncError, production_context, same
 
 NAME = "publication-history-v1"
@@ -23,6 +23,9 @@ FIELDS = set("""_official _viber _emergency _reminders _restore_reminders _sched
 _delivery_limits _delivery_pending _monitor_watchdog _lapka_watchdog slots date source updated
 off_minutes sent_at dual_preview status at telegram admin viber version attempts next expires
 since last_alert_at recovered_at last_recovery_attempt_at reported_via emergency""".split())
+FIELDS.update("""_platform_watchdog telegram_channel viber_channel admin_telegram admin_viber
+issue failures cycle alerted checked attempt via recovering""".split())
+FIELDS.update("admin:" + event for event in PLATFORM_EVENTS)
 KEY = re.compile(r"(?:(?:schedule|start|restore):)?[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?|admin:(?:monitor|lapka)(?:-recovery)?")
 STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:[.][0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?)?")
 
@@ -40,7 +43,7 @@ def allowed(value):
     if type(value) is list:
         return len(value) == 48 and all(type(x) is int and x in (0, 1) for x in value)
     if isinstance(value, str):
-        return value in ("sent", "suppressed", "telegram", "github", "official") or bool(STAMP.fullmatch(value))
+        return value in ("sent", "suppressed", "telegram", "viber", "github", "official", *PLATFORM_ISSUES) or bool(STAMP.fullmatch(value))
     return value is None or type(value) in (int, float, bool)
 
 

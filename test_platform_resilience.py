@@ -31,6 +31,21 @@ ENV = dict(
 )
 
 
+class FakeAdminIO:
+    def __init__(self, deadline):
+        self.deadline = deadline
+
+    def __call__(self, function, *args):
+        if function.__name__ == "probe":
+            return False
+        if "Telegram" in args[0] or "Viber" in args[0]:
+            return bot.Result.SENT_TEXT
+        return function(*args)
+
+    def close(self):
+        pass
+
+
 class ResilienceTests(unittest.TestCase):
     def cycle(self, group, state, env, bad=None, failure=None, event="emergency"):
         slots = [0] * 48
@@ -65,6 +80,7 @@ class ResilienceTests(unittest.TestCase):
             patch.dict(os.environ, env, clear=True),
             patch.object(sys, "argv", ["bot.py", "--group", group]),
             patch("bot.datetime", Clock),
+            patch("bot.AdminIO", FakeAdminIO),
             # HTTP mocks are process-local. Real spawn is exercised in test_delivery_worker.
             patch("bot.run_platforms", side_effect=lambda names, handle: [
                 handle(name, bot.direct) for name in names]),
@@ -173,7 +189,7 @@ class ResilienceTests(unittest.TestCase):
             for failure in (None, {"ok": 1}, RuntimeError("secret-detail")):
                 state = {}
                 result = self.cycle(group, state, ENV, "admin", failure, "admin")
-                self.assertEqual(result, (1, ["admin", "tg", "vb"]))
+                self.assertEqual(result, (1, ["tg", "vb", "admin"]))
                 self.assertEqual(state["_monitor_watchdog"]["reported_via"], "github")
 
     def test_shared_telegram_cooldown(self):

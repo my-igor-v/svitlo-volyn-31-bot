@@ -90,9 +90,9 @@ def post(platform, url, **kwargs):
     status = http if http >= 400 else code
     if http == 429 or code == (429 if tg else 12):
         raise DeliveryError(reason, Result.DEFERRED, retry=retry_seconds(data, response.headers))
-    if status in (401, 404) or (not tg and code in (2, 7, 8, 9, 15)):
+    if status in (401, 404) or (not tg and code == 2):
         raise DeliveryError(reason, block="token")
-    if status == 403 or (not tg and code in (5, 6, 18)):
+    if status == 403 or (not tg and code in (5, 6, 7, 8, 9, 15, 18)):
         raise DeliveryError(reason, block="target")
     detail = str(data.get("description" if tg else "status_message", "")).lower()
     media = (status == 400 or (not tg and code in (3, 4))) and any(
@@ -108,6 +108,7 @@ class Policy:
         self.blocked = set()
         self.deadline = None
         self.results = Counter()
+        self.observation = None  # Last actual transport outcome, never a deduplication skip.
         self.source_expiry = {}
 
     def prune(self, history):
@@ -116,7 +117,7 @@ class Policy:
         for field in ("_delivery_pending", "_delivery_limits"):
             entries = history.get(field, {})
             for key, value in list(entries.items()):
-                if field == "_delivery_limits" and key not in ("telegram", "viber", "admin"):
+                if field == "_delivery_limits" and key not in ("telegram", "viber", "admin", "admin_telegram", "admin_viber"):
                     continue
                 expires = value.get("expires") if field == "_delivery_pending" else value
                 if expires is not None and expires <= now:
@@ -184,11 +185,20 @@ class Policy:
             except Exception as exc:
                 error = DeliveryError(type(exc).__name__, Result.UNKNOWN)
             else:
+                self.observation = "ok"
                 if old:
                     pending.pop(event)
                 return result
 
             now = self.clock()
+            if error.block:
+                self.observation = error.block
+            elif error.result == Result.DEFERRED and error.retry:
+                self.observation = "rate"
+            elif error.result == Result.UNKNOWN or error.retry:
+                self.observation = "network"
+            elif error.result == Result.FAILED:
+                self.observation = "rejected"
             if error.block:
                 self.blocked.add(channel if error.block == "token" else (channel, target))
             if error.result == Result.DEFERRED and error.retry:

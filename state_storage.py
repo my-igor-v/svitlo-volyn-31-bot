@@ -55,7 +55,28 @@ def slots(values):
             and all(type(item) is int and item in (0, 1) for item in values), "слоти")
 
 
+PLATFORM_KEYS = ("telegram", "telegram_channel", "viber", "viber_channel")
+PLATFORM_EVENTS = {f"{key}-{phase}" for key in PLATFORM_KEYS for phase in ("up", "down")}
+PLATFORM_ISSUES = ("network", "rate", "token", "target", "config")
+
+
 def validate_shared(state):
+    for key, item in mapping(state.get("_platform_watchdog", {}), "_platform_watchdog").items():
+        require(key in PLATFORM_KEYS, "_platform_watchdog")
+        mapping(item, key)
+        for name in ("since", "updated"):
+            epoch(item.get(name))
+        for name in ("alerted", "checked", "attempt"):
+            if name in item:
+                epoch(item[name])
+        if "issue" in item:
+            require(item["issue"] in PLATFORM_ISSUES, key)
+            require(type(item.get("failures")) is int and item["failures"] > 0, key)
+            require(type(item.get("cycle")) is int and item["cycle"] >= 0, key)
+        else:
+            require(type(item.get("recovering")) is bool, key)
+        require(item.get("via", "github") in ("telegram", "viber", "github"), key)
+
     for key, entry in mapping(state.get("_official", {}), "_official").items():
         day(key)
         mapping(entry, "_official")
@@ -74,12 +95,12 @@ def validate_shared(state):
                 if key in record:
                     timestamp(record[key])
             if "reported_via" in record:
-                require(record["reported_via"] in ("telegram", "github"), field)
+                require(record["reported_via"] in ("telegram", "viber", "github"), field)
 
 
 def validate_delivery(history):
     limits = mapping(history.get("_delivery_limits", {}), "_delivery_limits")
-    for key in ("telegram", "viber", "admin"):
+    for key in ("telegram", "viber", "admin", "admin_telegram", "admin_viber"):
         if key in limits:
             epoch(limits[key])
     for event, entry in mapping(history.get("_delivery_pending", {}), "_delivery_pending").items():
@@ -98,6 +119,8 @@ def validate_delivery(history):
             require(version == key, "version")
         elif event == "emergency":
             require(type(version) is bool, "emergency")
+        elif kind == "admin" and key in PLATFORM_EVENTS:
+            epoch(version)
         elif kind == "admin" and key in ("lapka", "monitor", "lapka-recovery", "monitor-recovery"):
             timestamp(version)
         else:

@@ -12,7 +12,7 @@ from state_storage import StateError, decode, encode, validate_state, validate_u
 FILES = ("state.json", "state_5_1.json")
 BRANCH = "refs/heads/main"
 MISSING = object()
-RECORDS = {"_official", "_reminders", "_restore_reminders", "_delivery_pending",
+RECORDS = {"_platform_watchdog", "_official", "_reminders", "_restore_reminders", "_delivery_pending",
            "_delivery_limits", "_schedule_publications"}
 
 
@@ -117,7 +117,7 @@ def merge_platform(base, local, remote):
             records = {}
             for item in keys(*maps):
                 entries = [m.get(item, MISSING) for m in maps]
-                if key == "_delivery_limits" and item in ("telegram", "viber", "admin"):
+                if key == "_delivery_limits" and item in ("telegram", "viber", "admin", "admin_telegram", "admin_viber"):
                     value = max(entries[1:]) if MISSING not in entries[1:] else choose(*entries, key)
                 elif key == "_delivery_pending":
                     value = merge_pending(item, histories, entries)
