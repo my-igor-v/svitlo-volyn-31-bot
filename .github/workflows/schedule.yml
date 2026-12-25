@@ -1,4 +1,5 @@
 name: Svitlo Volyn
+run-name: history-v1 ${{ github.ref }} ${{ inputs.mode }}
 on:
   workflow_dispatch:
     inputs:
@@ -37,38 +38,60 @@ on:
           - '3.1'
           - '5.1'
 permissions:
-  contents: write
+  contents: read
 concurrency:
-  group: electricity-schedule
+  group: ${{ github.ref == 'refs/heads/main' && 'electricity-schedule' || format('offline-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   publish:
+    if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' && contains(fromJSON('["normal","today","tomorrow","both"]'), inputs.mode) }}
+    permissions:
+      contents: write
+      actions: read
     runs-on: ubuntu-latest
     # Один runner, один запит до Лапки та два незалежні кроки.
-    # Кожна група має ліміт 5 хв, спільний ліміт враховує підготовку.
+    # Внутрішній бюджет черги 120 с, аварійний ліміт кроку 3 хв.
     timeout-minutes: 12
-    steps:
+    steps: &schedule_steps
+      - name: Start job clock
+        run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: main
+          fetch-depth: 0
+          persist-credentials: ${{ github.job == 'publish' }}
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Install dependencies
         id: dependencies
         run: pip install -r requirements.txt
+      - name: Check publication history
+        id: history
+        timeout-minutes: 2
+        env:
+          RUN_MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.job == 'publish' && github.token || '' }}
+        run: |
+          if [[ "$RUN_MODE" == test-* || "$RUN_MODE" == check ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            timeout --kill-after=3s 105s python -u history_artifacts.py recover
+          fi
       - name: Fetch Lapka schedules | all queues
-        if: ${{ inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-restore-reminder' && inputs.mode != 'test-viber-restore-reminder' && inputs.mode != 'test-emergency' && inputs.mode != 'test-viber-emergency' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
+        if: ${{ steps.history.outputs.ready == 'true' && inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-restore-reminder' && inputs.mode != 'test-viber-restore-reminder' && inputs.mode != 'test-emergency' && inputs.mode != 'test-viber-emergency' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
         timeout-minutes: 1
         env:
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
         run: python -u bot.py --fetch-lapka "$RUNNER_TEMP/lapka-region.json"
       - name: Check electricity schedules | 3.1
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
-        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && steps.history.outputs.ready == 'true' && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
+        timeout-minutes: 3
         env:
+          TELEGRAM_ENABLED: ${{ vars.TELEGRAM_ENABLED || 'true' }}
+          VIBER_ENABLED: ${{ vars.VIBER_ENABLED || 'true' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
           LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
@@ -78,18 +101,24 @@ jobs:
           VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
           VIBER_TEST_SENDER_ID: ${{ secrets.VIBER_TEST_SENDER_ID }}
           IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
-          MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          # Keep the existing private Telegram route until the dedicated secrets are set.
+          MONITOR_ALERT_BOT_TOKEN: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN) || '' }}
+          MONITOR_ALERT_CHAT_ID: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_CHAT_ID || secrets.TELEGRAM_TEST_CHAT_ID) || '' }}
+          VIBER_ADMIN_CHANNEL_TOKEN: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_CHANNEL_TOKEN || '' }}
+          VIBER_ADMIN_SENDER_ID: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_SENDER_ID || '' }}
           TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
           VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
           VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
           GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
+          RUN_GROUP: ${{ inputs.group }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
-        run: python -u bot.py --group 3.1 --mode "$RUN_MODE"
+        run: bash .github/run-group.sh 3.1
       - name: Check electricity schedules | 5.1
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
-        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && steps.history.outputs.ready == 'true' && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
+        timeout-minutes: 3
         env:
+          TELEGRAM_ENABLED: ${{ vars.TELEGRAM_ENABLED || 'true' }}
+          VIBER_ENABLED: ${{ vars.VIBER_ENABLED || 'true' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
           LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
@@ -99,25 +128,105 @@ jobs:
           VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
           VIBER_TEST_SENDER_ID: ${{ secrets.VIBER_TEST_SENDER_ID }}
           IMAGES_REPO_TOKEN: ${{ secrets.IMAGES_REPO_TOKEN }}
-          MONITOR_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          MONITOR_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          # Keep the existing private Telegram route until the dedicated secrets are set.
+          MONITOR_ALERT_BOT_TOKEN: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN) || '' }}
+          MONITOR_ALERT_CHAT_ID: ${{ github.job == 'publish' && (secrets.MONITOR_ALERT_CHAT_ID || secrets.TELEGRAM_TEST_CHAT_ID) || '' }}
+          VIBER_ADMIN_CHANNEL_TOKEN: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_CHANNEL_TOKEN || '' }}
+          VIBER_ADMIN_SENDER_ID: ${{ github.job == 'publish' && secrets.VIBER_ADMIN_SENDER_ID || '' }}
           TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
           VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
           VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
           GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
-        run: python -u bot.py --group 5.1 --mode "$RUN_MODE"
+        run: bash .github/run-group.sh 5.1
+      - name: Prepare publication backup
+        id: backup
+        if: ${{ always() && steps.history.outputs.production == 'true' && steps.history.outputs.ready == 'true' }}
+        timeout-minutes: 1
+        env:
+          RUN_MODE: ${{ inputs.mode }}
+        run: timeout 15s python -u history_artifacts.py prepare
+      - name: Upload publication backup
+        if: ${{ always() && steps.backup.outputs.changed == 'true' && steps.history.outputs.production == 'true' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: publication-history-v1
+          path: ${{ runner.temp }}/history-backup/*.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Save publication history
-        if: ${{ always() && !startsWith(inputs.mode, 'test-') && inputs.mode != 'check' && steps.dependencies.outcome == 'success' }}
+        timeout-minutes: 2
+        if: ${{ always() && steps.history.outputs.production == 'true' && steps.history.outputs.ready == 'true' }}
+        env:
+          RUN_MODE: ${{ inputs.mode }}
+        run: timeout --kill-after=3s 90s python -u state_sync.py
+  test:
+    if: ${{ github.ref == 'refs/heads/main' && (startsWith(inputs.mode, 'test-') || inputs.mode == 'check') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps: *schedule_steps
+
+  regression:
+    if: ${{ github.ref == 'refs/heads/platform-resilience' && inputs.mode == 'check' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GIT_ALLOW_PROTOCOL: file
+      FIXTURE_NAME: resilience-fixture-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        env:
+          GIT_ALLOW_PROTOCOL: https
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify branch and install dependencies
         run: |
-          for file in state.json state_5_1.json; do
-            if [ -f "$file" ]; then
-              git add "$file"
-            fi
-          done
-          if ! git diff --cached --quiet; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Update publication history"
-            git push
-          fi
+          test "$GITHUB_REF" = refs/heads/platform-resilience
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip install -r requirements.txt
+      - name: Offline regression suite including both messengers and queues
+        timeout-minutes: 7
+        run: |
+          bash -n .github/run-group.sh
+          bash .github/check-budget.sh
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env -i PATH="$PATH" HOME="$HOME" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" GIT_ALLOW_PROTOCOL=file \
+            python -B -c 'import unittest
+          suite = unittest.defaultTestLoader.discover(".")
+          if suite.countTestCases() < 85:
+              raise SystemExit("Incomplete suite")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(not result.wasSuccessful() or bool(result.skipped))'
+          git diff --exit-code --quiet -- state.json state_5_1.json
+          python -m ci_artifact prepare
+      - name: Upload synthetic history only
+        id: fixture
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.FIXTURE_NAME }}
+          path: ${{ runner.temp }}/resilience-fixture/fixture.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Download current artifact by ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.fixture.outputs.artifact-id }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          gh api "$endpoint" > "$RUNNER_TEMP/metadata.json"
+          gh api "$endpoint/zip" > "$RUNNER_TEMP/fixture.zip"
+      - name: Verify provenance and restore twice to temporary Git
+        env:
+          ARTIFACT_ID: ${{ steps.fixture.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.fixture.outputs.artifact-digest }}
+        run: python -m ci_artifact verify
