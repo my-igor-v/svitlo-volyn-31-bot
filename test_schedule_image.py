@@ -37,6 +37,7 @@ class ImageTests(unittest.TestCase):
         env = dict(TELEGRAM_BOT_TOKEN="mock", TELEGRAM_TEST_CHAT_ID="123",
                    VIBER_TEST_CHANNEL_TOKEN="mock-test", VIBER_TEST_SENDER_ID="tester",
                    IMAGES_REPO_TOKEN="mock-images", LAPKA_API_KEY="mock-key")
+        env.update(TELEGRAM_ENABLED="false", VIBER_ENABLED="false")
         for group in ("3.1", "5.1"):
             for viber in (False, True):
                 for mode in ("today", "tomorrow", "both", "dual", "emergency", "reminder", "restore-reminder"):

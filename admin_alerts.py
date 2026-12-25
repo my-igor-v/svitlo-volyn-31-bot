@@ -31,14 +31,27 @@ def diagnostic(text, level="warning"):
             print("Не вдалося записати підсумок Actions")
 
 
+def platform_switches(env):
+    """Missing means enabled. None isolates a malformed switch."""
+    return {
+        name: {"true": True, "false": False}.get(
+            env.get(name.upper() + "_ENABLED", "true").strip().lower())
+        for name in ("telegram", "viber")
+    }
+
+
 def destinations(env):
+    enabled = platform_switches(env)
     routes = {}
     token = env.get("MONITOR_ALERT_BOT_TOKEN", "").strip()
     chat = env.get("MONITOR_ALERT_CHAT_ID", "").strip()
-    if token and chat.isascii() and chat.isdecimal() and len(chat) <= 19 and int(chat) > 0:
-        routes["telegram"] = (token, chat)
-    else:
-        diagnostic("Службовий Telegram не налаштовано")
+    if enabled["telegram"]:
+        if token and chat.isascii() and chat.isdecimal() and len(chat) <= 19 and int(chat) > 0:
+            routes["telegram"] = (token, chat)
+        else:
+            diagnostic("Службовий Telegram не налаштовано")
+    if not enabled["viber"]:
+        return routes
     token = env.get("VIBER_ADMIN_CHANNEL_TOKEN", "").strip()
     sender = env.get("VIBER_ADMIN_SENDER_ID", "").strip()
     reserved = {env.get(key, "").strip() for key in
@@ -157,11 +170,12 @@ def observe(router, group, peer, observations, tokens, cycle):
     now = policy.clock()
     records = state.get("_platform_watchdog", {})
     failed = False
+    enabled = platform_switches(os.environ)
     for key, label in LABELS.items():
         platform = key.split("_")[0]
         channel = key.endswith("_channel")
         outcome = observations.get(platform)
-        if outcome == "isolated":
+        if not enabled[platform] or outcome == "isolated":
             continue
         previous = records.get(key, {})
         if key == "telegram":

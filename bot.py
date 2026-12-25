@@ -4,7 +4,7 @@ from copy import deepcopy
 from threading import Event, Lock
 from state_storage import StateError, read_state, save_checkpoint
 from delivery_worker import direct, run_platforms
-from admin_alerts import AdminIO, Router, diagnostic, observe
+from admin_alerts import AdminIO, Router, diagnostic, observe, platform_switches
 from delivery import DeliveryError, Policy, Result, post, telegram_confirmed, viber_confirmed
 import os
 import json
@@ -1098,6 +1098,8 @@ def send_monitor_watchdog(message, group=DEFAULT_GROUP, *, policy=None, event=No
         return router.notify(message, event, version, preferred)
     # Якщо задані окремі секрети адміністратора, попередження йде приватно.
     # Не використовуємо виробничий CHANNEL як запасну адресу.
+    if not platform_switches(os.environ)["telegram"]:
+        return False
     token = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("MONITOR_ALERT_CHAT_ID", "").strip()
     digits = chat_id.removeprefix("-")
@@ -1306,9 +1308,10 @@ def production_destinations(group, errors):
     """Never fall back to group 3.1 destinations for a new group."""
     if group not in SUPPORTED_GROUPS:
         raise ValueError("Невідома група")
-    chat_id = CHANNEL
+    enabled = platform_switches(os.environ)
+    chat_id = CHANNEL if enabled["telegram"] else None
     suffix = "" if group == DEFAULT_GROUP else "_5_1"
-    if group != DEFAULT_GROUP:
+    if enabled["telegram"] and group != DEFAULT_GROUP:
         chat = os.environ.get("TELEGRAM_CHAT_ID_5_1", "").strip()
         if (chat.startswith("-100") and 4 < len(chat) <= 20
                 and chat[1:].isascii() and chat[1:].isdecimal() and int(chat) != CHANNEL):
@@ -1317,6 +1320,8 @@ def production_destinations(group, errors):
             errors.append("Telegram: потрібен окремий TELEGRAM_CHAT_ID_5_1 (ID каналу -100...)")
             chat_id = None
 
+    if not enabled["viber"]:
+        return chat_id, None, None
     token = os.environ.get("VIBER_CHANNEL_TOKEN" + suffix, "").strip()
     sender = os.environ.get("VIBER_SENDER_ID" + suffix, "").strip()
     if not token or not sender:
@@ -1401,8 +1406,20 @@ def run_group(started):
         if group != DEFAULT_GROUP:
             if os.environ.get("GROUP_5_1_ENABLED", "").lower() != "true":
                 raise SystemExit("Група 5.1: автоматичні публікації ще не ввімкнено")
+        enabled = platform_switches(os.environ)
+        for name, active in enabled.items():
+            if active is None:
+                error = f"{name.upper()}_ENABLED: очікується true або false"
+                errors.append(error)
+                diagnostic(error, "error")
+            elif not active:
+                diagnostic(f"{group} | {name}: вимкнено", "notice")
+        if not any(enabled.values()):
+            if errors:
+                raise SystemExit(1)
+            return
         production_chat, viber_token, viber_id = production_destinations(group, errors)
-        if not token and (group != DEFAULT_GROUP or os.environ.get("GITHUB_ACTIONS") == "true"):
+        if enabled["telegram"] and not token and (group != DEFAULT_GROUP or os.environ.get("GITHUB_ACTIONS") == "true"):
             errors.append("Telegram: відсутній токен")
     test_label = "Тестове повідомлення" if group == DEFAULT_GROUP else f"Тестове повідомлення | Група {group}"
     if test_mode and mode == "reminder":
@@ -1623,9 +1640,9 @@ def run_group(started):
                 peer_state = {}
             shared_admin = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip() == token
             cleanup = Policy(state, persist, lambda: datetime.now(KYIV).timestamp())
-            if "Telegram" not in blocked:
+            if enabled["telegram"] and "Telegram" not in blocked:
                 cleanup.prune(state)
-            if "Viber" not in blocked:
+            if enabled["viber"] and "Viber" not in blocked:
                 cleanup.prune(state.get("_viber", {}))
 
     schedules = []
@@ -1930,6 +1947,9 @@ def run_group(started):
                 observations["telegram"] = "channel_config"
             if not viber_token or not viber_id:
                 observations["viber"] = "channel_config"
+            for name, active in enabled.items():
+                if not active:
+                    observations.pop(name, None)
             for name in blocked:
                 observations[name.lower()] = "isolated"
 
@@ -1963,7 +1983,9 @@ def run_group(started):
             diagnostic(f"{group} | Lapka: {'збій' if lapka_error else 'доступна'} | "
                        f"Монітор: {'актуальний' if monitor_ok else 'немає актуального стану'}",
                        "warning" if lapka_error or not monitor_ok else "notice")
-            for name in ("telegram", "viber"):
+            for name, active in enabled.items():
+                if not active:
+                    continue
                 status = observations.get(name) or "без нових спроб"
                 diagnostic(f"{group} | {name}: {status}", "notice" if not observations.get(name)
                            or status == "ok" else "warning")

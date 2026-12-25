@@ -130,6 +130,35 @@ class ResilienceTests(unittest.TestCase):
             self.assertEqual(self.cycle(group, state, ENV), (0, [bad, bad]))
         self.assertEqual(self.cycle(group, state, ENV), (0, []))
 
+    def test_platform_switches(self):
+        for group in bot.SUPPORTED_GROUPS:
+            for key, off, live in (("TELEGRAM_ENABLED", "tg", "vb"), ("VIBER_ENABLED", "vb", "tg")):
+                for value, code in ((" False ", 0), ("invalid", 1)):
+                    with self.subTest(group=group, key=key, value=value):
+                        env = {k: v for k, v in ENV.items() if not k.startswith(key.split("_")[0])}
+                        env[key] = value
+                        state = {}
+                        self.assertEqual(self.cycle(group, state, env), (code, [live, live]))
+                        self.assertEqual(self.cycle(group, state, env), (code, []))
+                        self.assertNotIn("_emergency", state if off == "tg" else state.get("_viber", {}))
+                        self.assertEqual(self.cycle(group, state, ENV), (0, [off, off]))
+                        self.assertEqual(self.cycle(group, state, ENV), (0, []))
+                        self.assertEqual(self.cycle(group, state, env), (code, []))
+                        self.assertEqual(self.cycle(group, state, ENV), (0, []))
+
+                slots = [int(i == 21) for i in range(48)]
+                state = {DAY: slots, "_viber": {DAY: slots}}
+                self.assertEqual(self.cycle(group, state, dict(ENV, **{key: "false"}), event="start"),
+                                 (0, [live]))
+                with patch.object(Clock, "offset", 1200):
+                    self.assertEqual(self.cycle(group, state, ENV, event="start"), (0, []))
+
+            env = dict(ENV, TELEGRAM_ENABLED="false", VIBER_ENABLED="false")
+            state = {"_emergency": False}
+            self.assertEqual(self.cycle(group, state, env), (0, []))
+            self.assertEqual(state, {"_emergency": False})
+            self.assertEqual(self.cycle(group, state, dict(env, VIBER_ENABLED="bad")), (1, []))
+
     def test_configuration(self):
         for group, suffix in (("3.1", ""), ("5.1", "_5_1")):
             cases = [

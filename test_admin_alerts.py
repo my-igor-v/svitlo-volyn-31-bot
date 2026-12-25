@@ -39,6 +39,21 @@ class AlertTests(unittest.TestCase):
         return admin.observe(self.router, group, peer or {}, {"telegram": tg, "viber": vb},
                              {"telegram": "token", "viber": "second"}, cycle or self.seconds+1)
 
+    def test_disabled_routes_and_probes(self):
+        self.observe(tg="network", vb="network")
+        self.seconds = 20000
+        for name, other in (("telegram", "viber"), ("viber", "telegram")):
+            for value in ("false", "invalid"):
+                with patch.dict(os.environ, {name.upper() + "_ENABLED": value}):
+                    self.router = self.new_router(self.state)
+                    self.assertEqual(set(self.router.routes), {other})
+                    self.io.reset_mock()
+                    self.observe(**{"vb" if name == "telegram" else "tg": "isolated"})
+                    self.io.assert_not_called()
+                    self.assertTrue(self.router.notify("test", "admin:monitor", 1))
+                    self.assertIs(self.io.call_args.args[0],
+                                  bot.send_admin if other == "telegram" else admin.send_private_viber)
+
     def test_private_only(self):
         for token in ("", "first", "second", "test", " test "):
             self.assertNotIn("viber", admin.destinations(dict(PRIVATE, VIBER_ADMIN_CHANNEL_TOKEN=token)))

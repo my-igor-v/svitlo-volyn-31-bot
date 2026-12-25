@@ -90,6 +90,8 @@ jobs:
         if: ${{ !cancelled() && steps.history.outcome == 'success' && steps.history.outputs.ready == 'true' && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
         timeout-minutes: 3
         env:
+          TELEGRAM_ENABLED: ${{ vars.TELEGRAM_ENABLED || 'true' }}
+          VIBER_ENABLED: ${{ vars.VIBER_ENABLED || 'true' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
           LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
@@ -115,6 +117,8 @@ jobs:
         if: ${{ !cancelled() && steps.history.outcome == 'success' && steps.history.outputs.ready == 'true' && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
         timeout-minutes: 3
         env:
+          TELEGRAM_ENABLED: ${{ vars.TELEGRAM_ENABLED || 'true' }}
+          VIBER_ENABLED: ${{ vars.VIBER_ENABLED || 'true' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
           LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
