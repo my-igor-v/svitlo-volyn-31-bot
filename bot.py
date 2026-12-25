@@ -1,7 +1,8 @@
 
 import requests
 from copy import deepcopy
-from threading import Lock
+from threading import Event, Lock
+from state_storage import StateError, read_state, save_checkpoint
 from delivery_worker import direct, run_platforms
 from delivery import DeliveryError, Policy, Result, post, telegram_confirmed, viber_confirmed
 import os
@@ -61,25 +62,11 @@ def group_state_file(group):
 
 
 def load_state(path=None):
-    path = STATE_FILE if path is None else path
-    if path.exists():
-        return json.loads(
-            path.read_text(encoding="utf-8")
-        )
-
-    return {}
+    return read_state(STATE_FILE if path is None else path, allow_partial=True)
 
 
 def save_state(state, path=None):
-    path = STATE_FILE if path is None else path
-    temp = path.with_suffix(".tmp")
-
-    temp.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
-
-    temp.replace(path)
+    save_checkpoint(state, STATE_FILE if path is None else path)
 
 
 def fetch_lapka_region(api_key):
@@ -728,7 +715,7 @@ def publish(message, sender, *, on_result=None, policy=None, history=None, event
     try:
         result = (policy.run(history, event, version, lambda: sender(message), until=until)
                   if policy else sender(message))
-    except DeliveryError:
+    except (DeliveryError, StateError):
         raise
     except Exception as error:
         # Transport exceptions can include the request URL and credentials.
@@ -785,10 +772,13 @@ def prune_reminder_history(history, now):
 
 def remember_schedule_publication(history, date_key, slots, now, *, dual_preview=None):
     # Called only after a production channel has acknowledged the full schedule.
-    publication = {"sent_at": now.isoformat(), "slots": list(slots)}
+    publication = dict(history.get("_schedule_publications", {}).get(date_key, {}))
+    publication.update(sent_at=now.isoformat(), slots=list(slots))
+    previous_preview = publication.pop("dual_preview", {})
     if dual_preview is not None:
         # Only supplied after successful API acknowledgement of the dual image.
         publication["dual_preview"] = {
+            **previous_preview,
             "date": dual_preview["date"], "slots": list(dual_preview["slots"])
         }
     history.setdefault("_schedule_publications", {})[date_key] = publication
@@ -1120,6 +1110,8 @@ def send_monitor_watchdog(message, group=DEFAULT_GROUP, *, policy=None, event=No
         else:
             send()
         return True
+    except StateError:
+        raise
     except DeliveryError as error:
         print(f"Службовий Telegram: {error}")
         return False
@@ -1346,6 +1338,8 @@ def main():
     started = monotonic()
     try:
         return run_group(started)
+    except StateError as error:
+        raise SystemExit(f"Публікації зупинено: {error}") from None
     finally:
         print(f"Час виконання: {monotonic() - started:.2f} с", flush=True)
 
@@ -1473,7 +1467,19 @@ def run_group(started):
             print("Тест: подвійне зображення підтверджено")
         return
 
-    state = {} if mode == "check" else load_state(state_path)
+    try:
+        state = {} if mode == "check" else load_state(state_path)
+    except StateError:
+        if not test_mode:
+            raise
+        # Personal tests do not write or recover production history.
+        print("Тест без доступу до робочої історії")
+        state = {}
+    blocked = getattr(state, "blocked", {})
+    if test_mode and ("Viber" if viber_test else "Telegram") in blocked:
+        state = {}
+    elif not test_mode:
+        errors.extend(f"{name}: історію ізольовано: {reason}" for name, reason in blocked.items())
     timing = {}
     queue, operator = {}, {}
     lapka_error = None
@@ -1572,29 +1578,44 @@ def run_group(started):
     else:
         # Production senders are bound to the platform process only after startup.
         names = []
-        if token and production_chat is not None:
+        if token and production_chat is not None and "Telegram" not in blocked:
             names.append("Telegram")
-        if viber_token and viber_id:
+        if viber_token and viber_id and "Viber" not in blocked:
             names.append("Viber")
-            state.setdefault("_viber", {})
         if dry_run:
-            channels = [("Тест", state, None)]
+            channels = [("Тест", state if "Telegram" not in blocked else state["_viber"], None)]
+
+        write_failed = Event()
 
         def persist():
             if not dry_run:
-                save_state(state, state_path)
+                if write_failed.is_set():
+                    raise StateError("Попередній запис історії не вдався")
+                try:
+                    save_state(state, state_path)
+                except StateError:
+                    write_failed.set()
+                    raise
+                except OSError:
+                    write_failed.set()
+                    raise StateError("Не вдалося зберегти історію черги") from None
 
         if not dry_run:
             peer = group_state_file("5.1" if group == DEFAULT_GROUP else DEFAULT_GROUP)
             try:
-                limit = load_state(peer).get("_delivery_limits", {}).get("telegram", 0)
-            except (OSError, ValueError, AttributeError):
+                peer_state = load_state(peer)
+                limit = peer_state.get("_delivery_limits", {}).get("telegram", 0)
+                if type(limit) not in (int, float):
+                    raise StateError("Некоректний спільний ліміт")
+            except (StateError, OSError, ValueError, AttributeError):
                 print("Не вдалося перевірити спільний ліміт Telegram")
                 limit = 0
             shared_admin = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip() == token
             cleanup = Policy(state, persist, lambda: datetime.now(KYIV).timestamp())
-            cleanup.prune(state)
-            cleanup.prune(state.get("_viber", {}))
+            if "Telegram" not in blocked:
+                cleanup.prune(state)
+            if "Viber" not in blocked:
+                cleanup.prune(state.get("_viber", {}))
 
     schedules = []
     reminder_schedules = {}
@@ -1630,8 +1651,10 @@ def run_group(started):
         if chosen is None:
             print("Графік відсутній; публікація пропущена")
             continue
-        if chosen["source"] == "official" and cache.get(key) != chosen:
-            cache[key] = chosen
+        if chosen["source"] == "official" and any(
+            cache.get(key, {}).get(field) != value for field, value in chosen.items()
+        ):
+            cache[key] = {**cache.get(key, {}), **chosen}
             persist()
         slots = chosen["slots"]
         if mode == "normal" and reason == "Офіційний":
@@ -1845,17 +1868,23 @@ def run_group(started):
                 counts = " ".join(f"{key}={value}" for key, value in results.get(name, {}).items())
                 print(f"{group} | {name} | {monotonic()-begin:.2f} с | {counts or 'без доставок'}", flush=True)
 
-        def deliver(name, dispatch):
+        def deliver(name, worker):
+            def dispatch(*args, **kwargs):
+                if write_failed.is_set():
+                    raise DeliveryError("Запис стану недоступний", Result.DEFERRED)
+                return worker(*args, **kwargs)
+
             is_tg = name == "Telegram"
             history = telegram if is_tg else viber
 
             def checkpoint():
                 with lock:
                     if is_tg:
+                        has_viber = "_viber" in state
                         saved_viber = state.get("_viber")
                         state.clear()
                         state.update(deepcopy(history))
-                        if saved_viber is not None:
+                        if has_viber:
                             state["_viber"] = saved_viber
                     else:
                         state["_viber"] = deepcopy(history)
@@ -1865,9 +1894,9 @@ def run_group(started):
                             limit, shared_admin)
             checkpoint.policy = policy
             policy.dispatch = dispatch
-            if hasattr(dispatch, "deadline"):
-                dispatch.deadline = min(dispatch.deadline, deadline)
-            policy.deadline = getattr(dispatch, "deadline", deadline)
+            if hasattr(worker, "deadline"):
+                worker.deadline = min(worker.deadline, deadline)
+            policy.deadline = getattr(worker, "deadline", deadline)
             results[name] = policy.results
             if is_tg:
                 if mode == "normal":
@@ -1882,7 +1911,7 @@ def run_group(started):
                 sender = lambda message: dispatch(send_viber, message, viber_token, viber_id)
             process_channel(name, history, sender, checkpoint, dispatch)
 
-        if mode == "normal" and "Telegram" not in names:
+        if mode == "normal" and "Telegram" not in names and "Telegram" not in blocked:
             names.append("Telegram")  # Private watchdog may still have its own credentials.
         if names and monotonic() >= deadline:
             errors.append("Вичерпано бюджет доставок черги")

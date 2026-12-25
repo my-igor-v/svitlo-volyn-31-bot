@@ -116,6 +116,8 @@ class Policy:
         for field in ("_delivery_pending", "_delivery_limits"):
             entries = history.get(field, {})
             for key, value in list(entries.items()):
+                if field == "_delivery_limits" and key not in ("telegram", "viber", "admin"):
+                    continue
                 expires = value.get("expires") if field == "_delivery_pending" else value
                 if expires is not None and expires <= now:
                     del entries[key]
@@ -198,7 +200,7 @@ class Policy:
             if error.result == Result.UNKNOWN or old:
                 delay = {"start": 180, "restore": 180, "emergency": 300}.get(kind, 600)
                 history.setdefault("_delivery_pending", {})[event] = {
-                    "version": version, "attempts": 2 if old else 1, "next": now + delay,
+                    **(old or {}), "version": version, "attempts": 2 if old else 1, "next": now + delay,
                     "expires": until,
                 }
                 self.persist()

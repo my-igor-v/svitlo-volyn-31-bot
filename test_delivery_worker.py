@@ -59,6 +59,8 @@ class WorkerTests(unittest.TestCase):
 
         with TemporaryDirectory() as folder:
             root = Path(folder)
+            # Production now requires a pre-existing, valid history.
+            (root / "3.1.json").write_text('{"_emergency":false,"_viber":{"_emergency":false}}', encoding="utf8")
             env = dict(ENV, TELEGRAM_BOT_TOKEN=folder + "|" + tg,
                        VIBER_CHANNEL_TOKEN=folder + "|" + vb)
             official = {day: dict(source="official", slots=[0]*48,
