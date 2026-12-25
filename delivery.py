@@ -1,6 +1,6 @@
 """Delivery policy for a single sequential group run."""
 from enum import StrEnum
-from time import sleep, time
+from time import monotonic, sleep, time
 from email.utils import parsedate_to_datetime
 from math import ceil
 import socket
@@ -21,6 +21,7 @@ class Result(StrEnum):
 class DeliveryError(RuntimeError):
     def __init__(self, reason, result=Result.FAILED, *, retry=0, block=None, media=False):
         super().__init__(f"{result}: {reason}")
+        self.reason = reason
         self.result, self.retry, self.block, self.media = result, retry, block, media
 
 
@@ -96,6 +97,7 @@ class Policy:
         self.peer_limit, self.shared_admin = peer_limit, shared_admin
         self.retries = {}
         self.blocked = set()
+        self.deadline = None
 
     def prune(self, history):
         now = self.clock()
@@ -137,6 +139,8 @@ class Policy:
             raise DeliveryError(f"{event} blocked or rate limited", Result.DEFERRED)
 
         for attempt in range(2):
+            if self.deadline is not None and monotonic() >= self.deadline:
+                raise DeliveryError(f"{event} budget exhausted", Result.DEFERRED)
             if until is not None and self.clock() >= until:
                 raise DeliveryError(f"{event} expired", Result.SKIPPED)
             try:
@@ -157,6 +161,8 @@ class Policy:
                 history.setdefault("_delivery_limits", {})[channel] = now + error.retry
                 self.persist()
             # An actual second attempt consumes the deferred retry even on rejection.
+            if error.result == Result.DEFERRED and not error.retry:
+                raise error
             if error.result == Result.UNKNOWN or old:
                 delay = {"start": 180, "restore": 180, "emergency": 300}.get(kind, 600)
                 history.setdefault("_delivery_pending", {})[event] = {
@@ -171,6 +177,8 @@ class Policy:
                 raise error
             if attempt or self.retries.get(channel, 0) >= 2:
                 raise DeliveryError(f"retry exhausted ({error})", error.result)
+            if self.deadline is not None and monotonic() + error.retry >= self.deadline:
+                raise DeliveryError(f"{event} retry exceeds budget", Result.DEFERRED)
             if until is not None and now + error.retry >= until:
                 raise error
             self.retries[channel] = self.retries.get(channel, 0) + 1

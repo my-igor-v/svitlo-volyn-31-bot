@@ -1,5 +1,8 @@
 
 import requests
+from copy import deepcopy
+from threading import Lock
+from delivery_worker import direct, run_platforms
 from delivery import DeliveryError, Policy, Result, post, telegram_confirmed, viber_confirmed
 import os
 import json
@@ -1086,6 +1089,12 @@ def valid_lapka_updated(updated, now):
         return False
 
 
+def send_admin(message, token, chat_id):
+    post("tg", f"https://api.telegram.org/bot{token}/sendMessage",
+         json={"chat_id": chat_id, "text": message}, timeout=15, allow_redirects=False)
+    return Result.SENT_TEXT
+
+
 def send_monitor_watchdog(message, group=DEFAULT_GROUP, *, policy=None, event=None, version=None):
     # Якщо задані окремі секрети адміністратора, попередження йде приватно.
     # Не використовуємо виробничий CHANNEL як запасну адресу.
@@ -1100,9 +1109,8 @@ def send_monitor_watchdog(message, group=DEFAULT_GROUP, *, policy=None, event=No
     if group != DEFAULT_GROUP:
         message = f"Група {group}\n\n{message}"
     def send():
-        post("tg", f"https://api.telegram.org/bot{token}/sendMessage",
-             json={"chat_id": chat_id, "text": message}, timeout=15, allow_redirects=False)
-        return Result.SENT_TEXT
+        dispatch = getattr(policy, "dispatch", direct)
+        return dispatch(send_admin, message, token, chat_id)
 
     try:
         if policy:
@@ -1513,17 +1521,15 @@ def main():
         def persist():
             pass
     else:
-        channels = []
+        # Production senders are bound to the platform process only after startup.
+        names = []
         if token and production_chat is not None:
-            channels.append(("Telegram", state, lambda message: send_telegram(message, token, production_chat)))
+            names.append("Telegram")
         if viber_token and viber_id:
-            channels.append(("Viber", state.setdefault("_viber", {}),
-                             lambda message: send_viber(message, viber_token, viber_id)))
-        if not channels:
-            channels.append(("Тест", state, None))
-
+            names.append("Viber")
+            state.setdefault("_viber", {})
         if dry_run:
-            channels = [(name, history, None) for name, history, sender in channels]
+            channels = [("Тест", state, None)]
 
         def persist():
             if not dry_run:
@@ -1536,30 +1542,12 @@ def main():
             except (OSError, ValueError, AttributeError):
                 print("Не вдалося перевірити спільний ліміт Telegram")
                 limit = 0
-            persist.policy = Policy(state, persist, lambda: datetime.now(KYIV).timestamp(), limit,
-                                    os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip() == token)
-            persist.policy.prune(state)
-            persist.policy.prune(state.get("_viber", {}))
+            shared_admin = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip() == token
+            cleanup = Policy(state, persist, lambda: datetime.now(KYIV).timestamp())
+            cleanup.prune(state)
+            cleanup.prune(state.get("_viber", {}))
 
-        if mode == "normal" and not dry_run:
-            if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist, group):
-                errors.append("Контроль монітора: немає свіжого стану; службовий Telegram недоступний")
-            if lapka_watchdog(state, now, lapka_error, persist, group):
-                errors.append("Контроль Лапки: службовий Telegram недоступний")
-
-        for name, history, sender in channels:
-            print(f"\nАварійний режим: {name}")
-            try:
-                emergency_sender = sender
-                if sender is not None and name == "Telegram":
-                    emergency_sender = lambda message: send_telegram_emergency(
-                        message, token, production_chat
-                    )
-                check_emergency(operator, history, emergency_sender, persist, group)
-            except RuntimeError as error:
-                errors.append(f"{name}: {error}")
-
-    received = 0
+    schedules = []
     reminder_schedules = {}
 
     # Використовуємо той самий підтверджений знімок і той самий захист від
@@ -1573,7 +1561,6 @@ def main():
     for day, offset in [("today", 0), ("tomorrow", 1)]:
         if mode not in ("normal", "both", day):
             continue
-        force = mode != "normal"
         print(f"\nПеревірка: {day}")
 
         date = today + timedelta(days=offset)
@@ -1604,9 +1591,23 @@ def main():
         if chosen["source"] == "official":
             display_updated = datetime.fromisoformat(display_updated).strftime("%H:%M")
 
-        received += 1
+        schedules.append((day, date, key, chosen, slots, display_updated))
 
-        for name, history, sender in channels:
+    def process_channel(name, history, sender, persist, dispatch):
+        if not test_mode:
+            print(f"\nАварійний режим: {name}")
+            try:
+                emergency_sender = sender
+                if sender is not None and name == "Telegram":
+                    emergency_sender = lambda message: dispatch(send_telegram_emergency,
+                        message, token, production_chat
+                    )
+                check_emergency(operator, history, emergency_sender, persist, group)
+            except RuntimeError as error:
+                errors.append(f"{name}: {error}")
+
+        for day, date, key, chosen, slots, display_updated in schedules:
+            force = mode != "normal"
             print(f"Канал: {name}")
             try:
                 previous_slots = history.get(key)
@@ -1681,22 +1682,22 @@ def main():
                     # determines whether this publication gets the share button.
                     button_kwargs = {"reply_markup": telegram_share_markup(group)} if day == "tomorrow" else {}
                     if want_image:
-                        schedule_sender = lambda text: send_telegram_photo(
+                        schedule_sender = lambda text: dispatch(send_telegram_photo,
                             text, token, chat_id, slots, source=source, dual_preview=dual_preview, now=now,
                             **button_kwargs
                         )
                     else:
-                        schedule_sender = lambda text: send_telegram(
+                        schedule_sender = lambda text: dispatch(send_telegram,
                             text, token, chat_id, source=source, **button_kwargs
                         )
                 elif sender is not None and want_image:
                     if name == "Тестовий Viber":
-                        schedule_sender = lambda text: send_viber_photo(
+                        schedule_sender = lambda text: dispatch(send_viber_photo,
                             text, test_viber_token, test_viber_id, slots, images_token,
                             test=True, dual_preview=dual_preview, now=now
                         )
                     elif name == "Viber":
-                        schedule_sender = lambda text: send_viber_photo(
+                        schedule_sender = lambda text: dispatch(send_viber_photo,
                             text, viber_token, viber_id, slots, images_token, dual_preview=dual_preview, now=now
                         )
                 if test_mode and group != DEFAULT_GROUP:
@@ -1724,14 +1725,13 @@ def main():
                 errors.append(f"{name}: {error}")
 
 
-    if mode == "normal" and not test_mode:
-        print("\n=== Нагадування ===")
-        if operator.get("hasEmergency") is not False:
-            print("Нагадування пропущено: аварійний режим або його статус невідомий")
-        elif not reminder_schedules:
-            print("Нагадування пропущено: офіційний графік не підтверджено")
-        else:
-            for name, history, sender in channels:
+        if mode == "normal" and not test_mode:
+            print("\n=== Нагадування ===")
+            if operator.get("hasEmergency") is not False:
+                print("Нагадування пропущено: аварійний режим або його статус невідомий")
+            elif not reminder_schedules:
+                print("Нагадування пропущено: офіційний графік не підтверджено")
+            else:
                 print(f"Канал: {name}")
                 try:
                     check_reminders(reminder_schedules, history, sender, persist)
@@ -1743,7 +1743,7 @@ def main():
                 restore_sender = sender
                 html = sender is not None and name == "Telegram"
                 if html:
-                    restore_sender = lambda message: send_telegram(
+                    restore_sender = lambda message: dispatch(send_telegram,
                         message, token, production_chat, parse_mode="HTML"
                     )
                 try:
@@ -1754,6 +1754,56 @@ def main():
                 except (RuntimeError, ValueError) as error:
                     errors.append(f"{name}: нагадування про увімкнення: {error}")
 
+    if test_mode or dry_run:
+        for name, history, sender in channels:
+            process_channel(name, history, sender, persist, direct)
+    else:
+        # Neither controller sees the other platform's mutable working copy.
+        # Merge only completed checkpoints, serializing the single atomic file write.
+        lock = Lock()
+        telegram = deepcopy({k: v for k, v in state.items() if k != "_viber"})
+        viber = deepcopy(state.get("_viber", {}))
+
+        def handle(name, dispatch):
+            is_tg = name == "Telegram"
+            history = telegram if is_tg else viber
+
+            def checkpoint():
+                with lock:
+                    if is_tg:
+                        saved_viber = state.get("_viber")
+                        state.clear()
+                        state.update(deepcopy(history))
+                        if saved_viber is not None:
+                            state["_viber"] = saved_viber
+                    else:
+                        state["_viber"] = deepcopy(history)
+                    persist()
+
+            policy = Policy(telegram, checkpoint, lambda: datetime.now(KYIV).timestamp(),
+                            limit, shared_admin)
+            checkpoint.policy = policy
+            policy.dispatch = dispatch
+            policy.deadline = getattr(dispatch, "deadline", None)
+            if is_tg:
+                if mode == "normal":
+                    if monitor_watchdog(history, now, heartbeat_age, monitor_status, checkpoint, group):
+                        errors.append("Контроль монітора: немає свіжого стану; службовий Telegram недоступний")
+                    if lapka_watchdog(history, now, lapka_error, checkpoint, group):
+                        errors.append("Контроль Лапки: службовий Telegram недоступний")
+                if not token or production_chat is None:
+                    return
+                sender = lambda message: dispatch(send_telegram, message, token, production_chat)
+            else:
+                sender = lambda message: dispatch(send_viber, message, viber_token, viber_id)
+            process_channel(name, history, sender, checkpoint, dispatch)
+
+        if mode == "normal" and "Telegram" not in names:
+            names.append("Telegram")  # Private watchdog may still have its own credentials.
+        if names:
+            run_platforms(names, handle)
+
+    received = len(schedules)
     expected = 1 if mode in ("today", "tomorrow") else 2
     print(f"\nОтримано графіків: {received}/{expected}")
 

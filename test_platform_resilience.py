@@ -65,6 +65,10 @@ class ResilienceTests(unittest.TestCase):
             patch.dict(os.environ, env, clear=True),
             patch.object(sys, "argv", ["bot.py", "--group", group]),
             patch("bot.datetime", Clock),
+            # HTTP mocks are process-local. Real spawn is exercised in test_delivery_worker.
+            patch("bot.run_platforms", side_effect=lambda names, handle: [
+                handle(name, bot.direct) for name in names]),
+
             patch("bot.get_data", return_value={}),
             patch("bot.validate_lapka_data", return_value=({}, {"hasEmergency": event == "emergency"}, {})),
             patch("official_source.get_official_monitor", return_value=monitor),
