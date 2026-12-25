@@ -587,6 +587,18 @@ def telegram_share_markup(group):
     }]]}
 
 
+class DeliveryError(RuntimeError):
+    """Delivery failure with a diagnostic safe to log."""
+
+
+def telegram_confirmed(result):
+    return isinstance(result, dict) and result.get("ok") is True
+
+
+def viber_confirmed(result):
+    return isinstance(result, dict) and type(result.get("status")) is int and result["status"] == 0
+
+
 def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None, reply_markup=None, now=None):
     fallback_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     started = perf_counter()
@@ -624,7 +636,7 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
         return False
     finally:
         print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
-    if response.ok and isinstance(result, dict) and result.get("ok") is True:
+    if response.ok and telegram_confirmed(result):
         return True  # API confirmed the image, not the text fallback.
     print(f"Фото не підтверджено: HTTP {response.status_code}; резервний текст")
     send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
@@ -651,15 +663,15 @@ def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=
         )
 
         if not response.ok:
-            raise RuntimeError(
+            raise DeliveryError(
                 f"Помилка Telegram: HTTP {response.status_code}"
             )
 
-        if not response.json().get("ok"):
-            raise RuntimeError("Telegram не підтвердив надсилання")
+        if not telegram_confirmed(response.json()):
+            raise DeliveryError("Telegram не підтвердив надсилання")
 
     except requests.RequestException:
-        raise RuntimeError(
+        raise DeliveryError(
             "Помилка з'єднання з Telegram"
         ) from None
 
@@ -674,11 +686,11 @@ def send_viber(message, token, sender_id):
             timeout=30
         )
         if not response.ok:
-            raise RuntimeError(f"Помилка Viber: HTTP {response.status_code}")
-        if response.json().get("status") != 0:
-            raise RuntimeError("Viber не підтвердив публікацію")
+            raise DeliveryError(f"Помилка Viber: HTTP {response.status_code}")
+        if not viber_confirmed(response.json()):
+            raise DeliveryError("Viber не підтвердив публікацію")
     except (requests.RequestException, ValueError):
-        raise RuntimeError("Помилка запиту Viber") from None
+        raise DeliveryError("Помилка запиту Viber") from None
 
 
 def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False, dual_preview=None, now=None):
@@ -737,7 +749,7 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
             json={"auth_token": token, "from": sender_id, "type": "picture", "text": caption, "media": media},
             timeout=30, allow_redirects=False)
         result = response.json()
-        if response.ok and isinstance(result, dict) and result.get("status") == 0:
+        if response.ok and viber_confirmed(result):
             return True  # API confirmed the image, not the text fallback.
         print(f"Viber фото не підтверджено: HTTP {response.status_code}; резервний текст, можливий дубль")
     except (requests.RequestException, ValueError) as error:
@@ -753,7 +765,13 @@ def publish(message, sender, *, on_result=None):
     if sender is None:
         print("Тестовий режим. Повідомлення не надіслано.")
         return False
-    result = sender(message)
+    try:
+        result = sender(message)
+    except DeliveryError:
+        raise
+    except Exception as error:
+        # Transport exceptions can include the request URL and credentials.
+        raise DeliveryError(f"Збій доставки ({type(error).__name__})") from None
     if on_result is not None:
         on_result(result)
     print("Повідомлення надіслано")
@@ -1112,7 +1130,7 @@ def send_monitor_watchdog(message, group=DEFAULT_GROUP):
     if not token or not digits.isascii() or not digits.isdecimal():
         return False
     # Службові сповіщення не повинні потрапляти в жоден канал.
-    if int(chat_id) <= 0:
+    if len(digits) > 19 or int(chat_id) <= 0:
         return False
     if group != DEFAULT_GROUP:
         message = f"Група {group}\n\n{message}"
@@ -1122,9 +1140,10 @@ def send_monitor_watchdog(message, group=DEFAULT_GROUP):
             json={"chat_id": chat_id, "text": message},
             timeout=15, allow_redirects=False
         )
-        return response.status_code == 200 and response.json().get("ok") is True
-    except Exception:
+        return response.status_code == 200 and telegram_confirmed(response.json())
+    except Exception as error:
         # Не виводити URL або токен зі службового винятку.
+        print(f"Службовий Telegram: {type(error).__name__}")
         return False
 
 
@@ -1279,29 +1298,37 @@ def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
     return not delivered
 
 
-def production_destinations(group):
+def production_destinations(group, errors):
     """Never fall back to group 3.1 destinations for a new group."""
-    if group == DEFAULT_GROUP:
-        return CHANNEL, os.environ.get("VIBER_CHANNEL_TOKEN"), os.environ.get("VIBER_SENDER_ID")
-    if group != "5.1":
+    if group not in SUPPORTED_GROUPS:
         raise ValueError("Невідома група")
-    chat = os.environ.get("TELEGRAM_CHAT_ID_5_1", "").strip()
-    token = os.environ.get("VIBER_CHANNEL_TOKEN_5_1", "").strip()
-    sender = os.environ.get("VIBER_SENDER_ID_5_1", "").strip()
-    if not (chat.startswith("-100") and chat[1:].isascii() and chat[1:].isdecimal()
-            and len(chat) > 4 and int(chat) != CHANNEL):
-        raise SystemExit("Група 5.1: потрібен окремий TELEGRAM_CHAT_ID_5_1 (ID каналу -100...)")
+    chat_id = CHANNEL
+    suffix = "" if group == DEFAULT_GROUP else "_5_1"
+    if group != DEFAULT_GROUP:
+        chat = os.environ.get("TELEGRAM_CHAT_ID_5_1", "").strip()
+        if (chat.startswith("-100") and 4 < len(chat) <= 20
+                and chat[1:].isascii() and chat[1:].isdecimal() and int(chat) != CHANNEL):
+            chat_id = int(chat)
+        else:
+            errors.append("Telegram: потрібен окремий TELEGRAM_CHAT_ID_5_1 (ID каналу -100...)")
+            chat_id = None
+
+    token = os.environ.get("VIBER_CHANNEL_TOKEN" + suffix, "").strip()
+    sender = os.environ.get("VIBER_SENDER_ID" + suffix, "").strip()
     if not token or not sender:
-        raise SystemExit("Група 5.1: потрібні VIBER_CHANNEL_TOKEN_5_1 та VIBER_SENDER_ID_5_1")
-    if token in (os.environ.get("VIBER_CHANNEL_TOKEN", "").strip(),
-                 os.environ.get("VIBER_TEST_CHANNEL_TOKEN", "").strip()):
-        raise SystemExit("Група 5.1: Viber-токен має бути окремим")
-    return int(chat), token, sender
+        if group != DEFAULT_GROUP or token or sender or os.environ.get("GITHUB_ACTIONS") == "true":
+            errors.append("Viber: неповні налаштування")
+        return chat_id, None, None
+    if (token == os.environ.get("VIBER_TEST_CHANNEL_TOKEN", "").strip()
+            or (group != DEFAULT_GROUP and token == os.environ.get("VIBER_CHANNEL_TOKEN", "").strip())):
+        errors.append("Viber: токен має бути окремим")
+        return chat_id, None, None
+    return chat_id, token, sender
 
 
 def main():
     api_key = os.environ.get("LAPKA_API_KEY")
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
     import argparse
     parser = argparse.ArgumentParser()
@@ -1339,15 +1366,16 @@ def main():
     if test_mode and not viber_test and (not token or not test_chat.isascii() or not test_chat.isdecimal() or int(test_chat) <= 0):
         raise SystemExit("Тест: потрібні токен і додатний числовий TELEGRAM_TEST_CHAT_ID")
     # Режим check і особисті тести не потребують адрес нових каналів.
+    errors = []
     production_chat = None
     viber_token, viber_id = None, None
     if not test_mode and not dry_run:
         if group != DEFAULT_GROUP:
             if os.environ.get("GROUP_5_1_ENABLED", "").lower() != "true":
                 raise SystemExit("Група 5.1: автоматичні публікації ще не ввімкнено")
-            if not token or not images_token:
-                raise SystemExit("Група 5.1: потрібні TELEGRAM_BOT_TOKEN та IMAGES_REPO_TOKEN")
-        production_chat, viber_token, viber_id = production_destinations(group)
+        production_chat, viber_token, viber_id = production_destinations(group, errors)
+        if not token and (group != DEFAULT_GROUP or os.environ.get("GITHUB_ACTIONS") == "true"):
+            errors.append("Telegram: відсутній токен")
     test_label = "Тестове повідомлення" if group == DEFAULT_GROUP else f"Тестове повідомлення | Група {group}"
     if test_mode and mode == "reminder":
         # Fixed sample, isolated from production history and all schedule APIs.
@@ -1422,7 +1450,6 @@ def main():
         return
 
     state = {} if mode == "check" else load_state(state_path)
-    errors = []
     queue, operator = {}, {}
     lapka_error = None
     updated = "невідомо"
@@ -1500,10 +1527,6 @@ def main():
         if viber_token and viber_id:
             channels.append(("Viber", state.setdefault("_viber", {}),
                              lambda message: send_viber(message, viber_token, viber_id)))
-        elif not dry_run and (viber_token or viber_id or os.environ.get("GITHUB_ACTIONS") == "true"):
-            errors.append("Viber: неповні налаштування")
-        if not dry_run and not token and os.environ.get("GITHUB_ACTIONS") == "true":
-            errors.append("Telegram: відсутній токен")
         if not channels:
             channels.append(("Тест", state, None))
 
