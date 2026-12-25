@@ -56,13 +56,13 @@ jobs:
       - name: Start job clock
         run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: ${{ github.job == 'publish' }}
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Install dependencies
@@ -180,13 +180,13 @@ jobs:
       GIT_ALLOW_PROTOCOL: file
       FIXTURE_NAME: resilience-fixture-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         env:
           GIT_ALLOW_PROTOCOL: https
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Verify branch and install dependencies
@@ -230,96 +230,3 @@ jobs:
           ARTIFACT_ID: ${{ steps.fixture.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.fixture.outputs.artifact-digest }}
         run: python -m ci_artifact verify
-
-  control_guard:
-    name: Validate test route | ${{ inputs.mode }} | ${{ inputs.group }}
-    if: >-
-      github.ref == 'refs/heads/platform-resilience' && github.run_attempt == '1' &&
-      (inputs.group == '3.1' || inputs.group == '5.1') &&
-      contains(fromJSON('["test-today","test-dual","test-reminder","test-restore-reminder","test-emergency","test-viber-today","test-viber-dual","test-viber-reminder","test-viber-restore-reminder","test-viber-emergency"]'), inputs.mode)
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    permissions: {}
-    outputs:
-      distinct: ${{ steps.guard.outputs.distinct }}
-    steps:
-      - id: guard
-        env:
-          MODE: ${{ inputs.mode }}
-          TG_TEST: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
-          TG_SECOND: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
-          TG_ADMIN: ${{ secrets.MONITOR_ALERT_CHAT_ID }}
-          VB_TEST: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
-          VB_FIRST: ${{ secrets.VIBER_CHANNEL_TOKEN }}
-          VB_SECOND: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
-          VB_ADMIN: ${{ secrets.VIBER_ADMIN_CHANNEL_TOKEN }}
-          SENDER_TEST: ${{ secrets.VIBER_TEST_SENDER_ID }}
-          SENDER_FIRST: ${{ secrets.VIBER_SENDER_ID }}
-          SENDER_SECOND: ${{ secrets.VIBER_SENDER_ID_5_1 }}
-          SENDER_ADMIN: ${{ secrets.VIBER_ADMIN_SENDER_ID }}
-        shell: python
-        run: |
-          import os
-
-          def value(key):
-              return os.environ[key].strip()
-
-          def distinct(prefix, roles):
-              candidate = value(prefix + "_TEST")
-              return candidate and all(candidate != value(prefix + "_" + role) for role in roles)
-
-          if value("MODE").startswith("test-viber-"):
-              roles = ("FIRST", "SECOND", "ADMIN")
-              safe = distinct("VB", roles) and distinct("SENDER", roles)
-          else:
-              # Both production channels require negative IDs. The private fallback stays enabled.
-              chat = value("TG_TEST")
-              safe = chat.isascii() and chat.isdecimal() and 0 < len(chat) <= 19 and int(chat) > 0
-              for key in ("TG_SECOND", "TG_ADMIN"):
-                  other = value(key)
-                  if safe and other and (not other.removeprefix("-").isdecimal() or int(other) == int(chat)):
-                      safe = False
-          if not safe:
-              raise SystemExit("Test destination is missing or overlaps a configured route")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("distinct=true", file=output)
-
-
-  control:
-    needs: control_guard
-    name: Real test delivery | ${{ inputs.mode }} | ${{ inputs.group }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    concurrency:
-      group: resilience-test-delivery
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Verify selected revision and install dependencies
-        run: |
-          test "$GITHUB_REF" = refs/heads/platform-resilience
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python -m pip install -r requirements.txt
-      - name: Deliver fixed sample to one test recipient
-        timeout-minutes: 2
-        env:
-          RUN_MODE: ${{ inputs.mode }}
-          RUN_GROUP: ${{ inputs.group }}
-          TELEGRAM_BOT_TOKEN: ${{ !startsWith(inputs.mode, 'test-viber-') && secrets.TELEGRAM_BOT_TOKEN || '' }}
-          TELEGRAM_TEST_CHAT_ID: ${{ !startsWith(inputs.mode, 'test-viber-') && secrets.TELEGRAM_TEST_CHAT_ID || '' }}
-          VIBER_TEST_CHANNEL_TOKEN: ${{ startsWith(inputs.mode, 'test-viber-') && secrets.VIBER_TEST_CHANNEL_TOKEN || '' }}
-          VIBER_TEST_SENDER_ID: ${{ startsWith(inputs.mode, 'test-viber-') && secrets.VIBER_TEST_SENDER_ID || '' }}
-          ROUTE_DISTINCT: ${{ needs.control_guard.outputs.distinct }}
-          IMAGES_REPO_TOKEN: ${{ (inputs.mode == 'test-viber-today' || inputs.mode == 'test-viber-dual') && secrets.IMAGES_REPO_TOKEN || '' }}
-        run: python -B -m ci_control
-      - name: Verify untouched history
-        if: always()
-        run: git diff --exit-code --quiet HEAD -- state.json state_5_1.json

@@ -86,6 +86,57 @@ class Guards(unittest.TestCase):
         api.download.assert_not_called()
         sync.run.assert_not_called()
 
+    def test_verified_legacy_boundary(self):
+        for count in (500, 501, 2500):
+            with self.subTest(count=count):
+                api, sync = Mock(), Mock()
+                sync.oid.return_value = h.LEGACY_WORKFLOW_REVISION
+                legacy = dict(run_info(), display_title="Svitlo Volyn", conclusion="success",
+                              head_sha="b"*40)
+                runs = [current_run()] + [dict(legacy, id=10000-i) for i in range(count)]
+                api.get.side_effect = [{"workflow_runs": runs[i:i+100]} for i in range(0, len(runs), 100)]
+                self.assertFalse(h.recover(sync, api, context()))
+                api.get.assert_called_once()
+                sync.git.assert_called_once_with("merge-base", "--is-ancestor", "b"*40, "a"*40)
+                sync.oid.assert_called_once_with("log", "-1", "--format=%H", "b"*40, "--", h.WORKFLOW)
+                sync.run.assert_not_called()
+
+    def test_untrusted_legacy_boundary(self):
+        legacy = dict(run_info(), display_title="Svitlo Volyn", conclusion="success")
+        for changes in (dict(head_branch="test"), dict(head_repository={"id": 1}),
+                        dict(path="other.yml"), dict(head_sha="--all"),
+                        dict(conclusion="failure"), dict(status="in_progress"), {}):
+            with self.subTest(changes=changes):
+                api, sync = Mock(), Mock()
+                sync.oid.return_value = "f"*40  # different revision, including a later revert
+                api.get.return_value = {"workflow_runs": [current_run(), {**legacy, **changes}]}
+                with self.assertRaises(SyncError):
+                    h.recover(sync, api, context())
+                sync.run.assert_not_called()
+        sync.git.side_effect = SyncError("not an ancestor")
+        sync.oid.return_value = h.LEGACY_WORKFLOW_REVISION
+        with self.assertRaises(SyncError):
+            h.recover(sync, api, context())
+
+    def test_no_boundary_at_page_limit(self):
+        api = Mock()
+        test = dict(run_info(), display_title="history-v1 refs/heads/main check")
+        api.get.side_effect = [{"workflow_runs": [current_run()] + [test]*99}] + [
+            {"workflow_runs": [test]*100} for _ in range(4)]
+        with self.assertRaises(SyncError):
+            h.recover(Mock(), api, context())
+        self.assertEqual(api.get.call_count, 5)
+
+    def test_unsaved_first_run_precedes_legacy_boundary(self):
+        api, sync = api_for(b""), Mock()
+        runs, jobs = api.get(), api.get()
+        runs["workflow_runs"].append(dict(run_info(), display_title="Svitlo Volyn", conclusion="success"))
+        api.get.side_effect = [runs, jobs, {"artifacts": []}]
+        with self.assertRaises(SyncError):
+            h.recover(sync, api, context())
+        sync.oid.assert_not_called()
+        sync.run.assert_not_called()
+
     def test_missing_preflight_evidence(self):
         for runs in ([], [dict(run_info(), conclusion="success")]):
             api = Mock()

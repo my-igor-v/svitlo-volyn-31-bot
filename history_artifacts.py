@@ -15,6 +15,9 @@ import requests
 from state_storage import PLATFORM_EVENTS, PLATFORM_ISSUES, decode, encode, validate_update
 from state_sync import BRANCH, FILES, MODES, WORKFLOW, Sync, SyncError, production_context, same
 
+# Last change to schedule.yml on main before history-v1. Subsequent state-only
+# commits keep this revision. A later rollback of the YAML must not qualify.
+LEGACY_WORKFLOW_REVISION = "59aa573c3e731a7c552a2019fb8d1f4d556439aa"
 NAME = "publication-history-v1"
 LIMIT = 4 * 1024 * 1024
 TITLES = {f"history-v1 {BRANCH} {mode}": mode for mode in MODES}
@@ -181,6 +184,18 @@ def recover(sync, api, env):
                 check(TITLES.get(run["display_title"]) == env["RUN_MODE"])
                 found_current = True
                 continue
+            if run["display_title"] == "Svitlo Volyn":
+                # Stop only at a verified, completed pre-migration dispatch.
+                sha = run["head_sha"]
+                check(found_current and run["status"] == "completed" and run["conclusion"] == "success"
+                      and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
+                      and run["path"].split("@")[0] == WORKFLOW
+                      and run["repository"]["id"] == run["head_repository"]["id"] == repo_id
+                      and re.fullmatch("[0-9a-f]{40}", sha))
+                sync.git("merge-base", "--is-ancestor", sha, env["GITHUB_SHA"])
+                check(sync.oid("log", "-1", "--format=%H", sha, "--", WORKFLOW)
+                      == LEGACY_WORKFLOW_REVISION)
+                return False
             if run["display_title"] not in TITLES:
                 continue
             check(run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
