@@ -40,7 +40,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: electricity-schedule
+  group: ${{ github.ref == 'refs/heads/main' && 'electricity-schedule' || format('offline-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   publish:
@@ -162,9 +162,71 @@ jobs:
           RUN_MODE: ${{ inputs.mode }}
         run: timeout --kill-after=3s 90s python -u state_sync.py
   test:
-    if: ${{ startsWith(inputs.mode, 'test-') || inputs.mode == 'check' }}
+    if: ${{ github.ref == 'refs/heads/main' && (startsWith(inputs.mode, 'test-') || inputs.mode == 'check') }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
       contents: read
     steps: *schedule_steps
+
+  regression:
+    if: ${{ github.ref == 'refs/heads/platform-resilience' && (inputs.mode == 'check' || startsWith(inputs.mode, 'test-')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GIT_ALLOW_PROTOCOL: file
+      FIXTURE_NAME: resilience-fixture-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_ALLOW_PROTOCOL: https
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify branch and install dependencies
+        run: |
+          test "$GITHUB_REF" = refs/heads/platform-resilience
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip install -r requirements.txt
+      - name: Offline regression suite including both messengers and queues
+        timeout-minutes: 7
+        run: |
+          bash -n .github/run-group.sh
+          bash .github/check-budget.sh
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env -i PATH="$PATH" HOME="$HOME" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" GIT_ALLOW_PROTOCOL=file \
+            python -B -c 'import unittest
+          suite = unittest.defaultTestLoader.discover(".")
+          if suite.countTestCases() < 85:
+              raise SystemExit("Incomplete suite")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(not result.wasSuccessful() or bool(result.skipped))'
+          git diff --exit-code --quiet -- state.json state_5_1.json
+          python -m ci_artifact prepare
+      - name: Upload synthetic history only
+        id: fixture
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.FIXTURE_NAME }}
+          path: ${{ runner.temp }}/resilience-fixture/fixture.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Download current artifact by ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.fixture.outputs.artifact-id }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          gh api "$endpoint" > "$RUNNER_TEMP/metadata.json"
+          gh api "$endpoint/zip" > "$RUNNER_TEMP/fixture.zip"
+      - name: Verify provenance and restore twice to temporary Git
+        env:
+          ARTIFACT_ID: ${{ steps.fixture.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.fixture.outputs.artifact-digest }}
+        run: python -m ci_artifact verify
