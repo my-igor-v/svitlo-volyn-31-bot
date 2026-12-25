@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reserve final persistence and runner overhead even after a slow setup.
-remaining=$((JOB_STARTED_AT + 720 - $(date +%s) - 90 - 15))
+# Reserve 15 s packaging, 60 s upload, 90 s sync and 15 s runner overhead.
+remaining=$((JOB_STARTED_AT + 720 - $(date +%s) - 15 - 60 - 90 - 15))
 if [[ "$1" == 3.1 && "${RUN_GROUP:-auto}" != 3.1 && "${RUN_MODE:-normal}" == normal && "$GROUP_5_1_ENABLED" == true ]]; then
     remaining=$((remaining - 135))
     export LAPKA_NEXT_GROUP=1

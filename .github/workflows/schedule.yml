@@ -1,4 +1,5 @@
 name: Svitlo Volyn
+run-name: history-v1 ${{ github.ref }} ${{ inputs.mode }}
 on:
   workflow_dispatch:
     inputs:
@@ -37,23 +38,29 @@ on:
           - '3.1'
           - '5.1'
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: electricity-schedule
   cancel-in-progress: false
 jobs:
   publish:
+    if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == '1' && contains(fromJSON('["normal","today","tomorrow","both"]'), inputs.mode) }}
+    permissions:
+      contents: write
+      actions: read
     runs-on: ubuntu-latest
     # Один runner, один запит до Лапки та два незалежні кроки.
     # Внутрішній бюджет черги 120 с, аварійний ліміт кроку 3 хв.
     timeout-minutes: 12
-    steps:
+    steps: &schedule_steps
       - name: Start job clock
         run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
+          persist-credentials: ${{ github.job == 'publish' }}
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -61,14 +68,26 @@ jobs:
       - name: Install dependencies
         id: dependencies
         run: pip install -r requirements.txt
+      - name: Check publication history
+        id: history
+        timeout-minutes: 2
+        env:
+          RUN_MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.job == 'publish' && github.token || '' }}
+        run: |
+          if [[ "$RUN_MODE" == test-* || "$RUN_MODE" == check ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            timeout --kill-after=3s 105s python -u history_artifacts.py recover
+          fi
       - name: Fetch Lapka schedules | all queues
-        if: ${{ inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-restore-reminder' && inputs.mode != 'test-viber-restore-reminder' && inputs.mode != 'test-emergency' && inputs.mode != 'test-viber-emergency' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
+        if: ${{ steps.history.outputs.ready == 'true' && inputs.mode != 'test-reminder' && inputs.mode != 'test-viber-reminder' && inputs.mode != 'test-restore-reminder' && inputs.mode != 'test-viber-restore-reminder' && inputs.mode != 'test-emergency' && inputs.mode != 'test-viber-emergency' && inputs.mode != 'test-dual' && inputs.mode != 'test-viber-dual' }}
         timeout-minutes: 1
         env:
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
         run: python -u bot.py --fetch-lapka "$RUNNER_TEMP/lapka-region.json"
       - name: Check electricity schedules | 3.1
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && steps.history.outputs.ready == 'true' && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
         timeout-minutes: 3
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -90,7 +109,7 @@ jobs:
           RUN_MODE: ${{ inputs.mode || 'normal' }}
         run: bash .github/run-group.sh 3.1
       - name: Check electricity schedules | 5.1
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && steps.history.outputs.ready == 'true' && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
         timeout-minutes: 3
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -110,7 +129,32 @@ jobs:
           GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
         run: bash .github/run-group.sh 5.1
+      - name: Prepare publication backup
+        id: backup
+        if: ${{ always() && steps.history.outputs.production == 'true' && steps.history.outputs.ready == 'true' }}
+        timeout-minutes: 1
+        env:
+          RUN_MODE: ${{ inputs.mode }}
+        run: timeout 15s python -u history_artifacts.py prepare
+      - name: Upload publication backup
+        if: ${{ always() && steps.backup.outputs.changed == 'true' && steps.history.outputs.production == 'true' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: publication-history-v1
+          path: ${{ runner.temp }}/history-backup/*.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Save publication history
         timeout-minutes: 2
-        if: ${{ always() && !startsWith(inputs.mode, 'test-') && inputs.mode != 'check' && steps.dependencies.outcome == 'success' }}
+        if: ${{ always() && steps.history.outputs.production == 'true' && steps.history.outputs.ready == 'true' }}
+        env:
+          RUN_MODE: ${{ inputs.mode }}
         run: timeout --kill-after=3s 90s python -u state_sync.py
+  test:
+    if: ${{ startsWith(inputs.mode, 'test-') || inputs.mode == 'check' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps: *schedule_steps

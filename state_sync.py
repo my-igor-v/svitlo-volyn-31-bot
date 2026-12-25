@@ -205,7 +205,7 @@ class Sync:
         tree = self.oid("write-tree")
         return self.oid("commit-tree", tree, "-p", tip, "-m", "Update publication history")
 
-    def run(self):
+    def changes(self):
         changes = {}
         for name in FILES:
             raw = self.git("cat-file", "blob", "HEAD:" + name)
@@ -219,6 +219,11 @@ class Sync:
             if not same(base, local):
                 validate_update(base, local)
                 changes[name] = base, local
+        return changes
+
+    def run(self, changes=None):
+        if changes is None:
+            changes = self.changes()
         if not changes:
             print("Історія без змін")
             return
@@ -252,6 +257,19 @@ class Sync:
         raise SyncError("Збереження історії не підтверджено за відведені спроби або час")
 
 
+WORKFLOW = ".github/workflows/schedule.yml"
+MODES = ("normal", "today", "tomorrow", "both")
+
+
+def production_context(env):
+    repo = env["GITHUB_REPOSITORY"]
+    if (env.get("GITHUB_REF") != BRANCH or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or env.get("GITHUB_WORKFLOW_REF") != f"{repo}/{WORKFLOW}@{BRANCH}"
+            or env.get("RUN_MODE") not in MODES or env.get("GITHUB_RUN_ATTEMPT") != "1"):
+        raise SyncError("Заборонений контекст збереження історії")
+    return repo
+
+
 def synchronize(repo):
     deadline = monotonic() + 90
     with TemporaryDirectory() as temp:
@@ -260,6 +278,7 @@ def synchronize(repo):
 
 if __name__ == "__main__":
     try:
+        production_context(os.environ)
         synchronize(Path.cwd())
     except (SyncError, StateError) as error:
         raise SystemExit(str(error)) from None
