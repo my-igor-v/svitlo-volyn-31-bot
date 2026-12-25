@@ -1,5 +1,6 @@
 
 import requests
+from delivery import DeliveryError, Policy, Result, post, telegram_confirmed, viber_confirmed
 import os
 import json
 from html import escape
@@ -587,18 +588,6 @@ def telegram_share_markup(group):
     }]]}
 
 
-class DeliveryError(RuntimeError):
-    """Delivery failure with a diagnostic safe to log."""
-
-
-def telegram_confirmed(result):
-    return isinstance(result, dict) and result.get("ok") is True
-
-
-def viber_confirmed(result):
-    return isinstance(result, dict) and type(result.get("status")) is int and result["status"] == 0
-
-
 def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_preview=None, reply_markup=None, now=None):
     fallback_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     started = perf_counter()
@@ -614,7 +603,7 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
     except Exception as error:
         print(f"Генерація PNG: {type(error).__name__}; резервний текст")
         send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
-        return False
+        return Result.SENT_FALLBACK
     print(f"Генерація PNG: {perf_counter()-started:.3f} с; {len(photo)} байт")
     started = perf_counter()
     data = {"chat_id": chat_id, "caption": caption, "show_caption_above_media": "true"}
@@ -623,24 +612,17 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
     if source is not None:
         data["parse_mode"] = "HTML"
     try:
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/sendPhoto",
-            data=data,
-            files={"photo": ("schedule.png", photo, "image/png")},
-            timeout=30
-        )
-        result = response.json()
-    except (requests.RequestException, ValueError) as error:
-        print(f"Фото: результат невідомий ({type(error).__name__}); резервний текст, можливий дубль")
+        post("tg", f"https://api.telegram.org/bot{token}/sendPhoto",
+             data=data, files={"photo": ("schedule.png", photo, "image/png")}, timeout=30)
+        return Result.SENT_PHOTO
+    except DeliveryError as error:
+        if not error.media:
+            raise
+        print(f"Фото відхилено ({error}); резервний текст")
         send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
-        return False
+        return Result.SENT_FALLBACK
     finally:
         print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
-    if response.ok and telegram_confirmed(result):
-        return True  # API confirmed the image, not the text fallback.
-    print(f"Фото не підтверджено: HTTP {response.status_code}; резервний текст")
-    send_telegram(message, token, chat_id, source=source, **fallback_kwargs)
-    return False
 
 
 def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=None, parse_mode=None):
@@ -655,49 +637,23 @@ def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=
             parse_mode="HTML",
             link_preview_options={"is_disabled": True}
         )
-    try:
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json=payload,
-            timeout=30
-        )
-
-        if not response.ok:
-            raise DeliveryError(
-                f"Помилка Telegram: HTTP {response.status_code}"
-            )
-
-        if not telegram_confirmed(response.json()):
-            raise DeliveryError("Telegram не підтвердив надсилання")
-
-    except requests.RequestException:
-        raise DeliveryError(
-            "Помилка з'єднання з Telegram"
-        ) from None
+    post("tg", f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=30)
+    return Result.SENT_TEXT
 
 
 def send_viber(message, token, sender_id):
-    try:
-        response = requests.post(
-            "https://chatapi.viber.com/pa/post",
-            headers={"X-Viber-Auth-Token": token},
-            json={"auth_token": token, "from": sender_id,
-                  "type": "text", "text": message},
-            timeout=30
-        )
-        if not response.ok:
-            raise DeliveryError(f"Помилка Viber: HTTP {response.status_code}")
-        if not viber_confirmed(response.json()):
-            raise DeliveryError("Viber не підтвердив публікацію")
-    except (requests.RequestException, ValueError):
-        raise DeliveryError("Помилка запиту Viber") from None
+    post("vb", "https://chatapi.viber.com/pa/post",
+         headers={"X-Viber-Auth-Token": token},
+         json={"auth_token": token, "from": sender_id, "type": "text", "text": message},
+         timeout=30)
+    return Result.SENT_TEXT
 
 
 def send_viber_photo(message, token, sender_id, slots, images_token, *, test=False, dual_preview=None, now=None):
     if not images_token:
         print("Viber: IMAGES_REPO_TOKEN відсутній; резервний текст")
         send_viber(message, token, sender_id)
-        return False
+        return Result.SENT_FALLBACK
 
     from uuid import uuid4
     from base64 import b64encode
@@ -741,37 +697,39 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
     except Exception as error:
         print(f"Viber підготовка фото: {type(error).__name__}; резервний текст")
         send_viber(message, token, sender_id)
-        return False
+        return Result.SENT_FALLBACK
     started = perf_counter()
     try:
-        response = requests.post("https://chatapi.viber.com/pa/post",
+        post("vb", "https://chatapi.viber.com/pa/post",
             headers={"X-Viber-Auth-Token": token},
             json={"auth_token": token, "from": sender_id, "type": "picture", "text": caption, "media": media},
             timeout=30, allow_redirects=False)
-        result = response.json()
-        if response.ok and viber_confirmed(result):
-            return True  # API confirmed the image, not the text fallback.
-        print(f"Viber фото не підтверджено: HTTP {response.status_code}; резервний текст, можливий дубль")
-    except (requests.RequestException, ValueError) as error:
-        print(f"Viber фото: {type(error).__name__}; резервний текст, можливий дубль")
+        return Result.SENT_PHOTO
+    except DeliveryError as error:
+        if not error.media:
+            raise
+        print(f"Viber фото відхилено ({error}); резервний текст")
     finally:
         print(f"Viber picture: {perf_counter()-started:.3f} с")
     send_viber(message, token, sender_id)
-    return False
+    return Result.SENT_FALLBACK
 
 
-def publish(message, sender, *, on_result=None):
+def publish(message, sender, *, on_result=None, policy=None, history=None, event=None, version=None, until=None):
     print(message)
     if sender is None:
         print("Тестовий режим. Повідомлення не надіслано.")
         return False
     try:
-        result = sender(message)
+        result = (policy.run(history, event, version, lambda: sender(message), until=until)
+                  if policy else sender(message))
     except DeliveryError:
         raise
     except Exception as error:
         # Transport exceptions can include the request URL and credentials.
         raise DeliveryError(f"Збій доставки ({type(error).__name__})") from None
+    if result not in (Result.SENT_TEXT, Result.SENT_PHOTO, Result.SENT_FALLBACK):
+        raise DeliveryError("Непідтверджений результат", Result.UNKNOWN)
     if on_result is not None:
         on_result(result)
     print("Повідомлення надіслано")
@@ -990,7 +948,8 @@ def check_reminders(schedules, history, sender, persist, now=None):
                 continue
 
             message = create_reminder(ceil(seconds / 60), start, end)
-            if publish(message, sender):
+            if publish(message, sender, policy=getattr(persist, "policy", None),
+                       history=history, event=f"start:{key}", version=key, until=starts_at.timestamp()):
                 sent_at = now if now is not None else datetime.now(KYIV)
                 history.setdefault("_reminders", {})[key] = {
                     "status": "sent",
@@ -1030,7 +989,8 @@ def check_restore_reminders(schedules, history, sender, persist, now=None, *, te
             message = create_restore_reminder(
                 ceil(seconds / 60), end % 1440, telegram_html=telegram_html
             )
-            if publish(message, sender):
+            if publish(message, sender, policy=getattr(persist, "policy", None),
+                       history=history, event=f"restore:{key}", version=key, until=ends_at.timestamp()):
                 sent_at = now if now is not None else datetime.now(KYIV)
                 history.setdefault("_restore_reminders", {})[key] = {
                     "status": "sent",
@@ -1059,7 +1019,7 @@ def send_telegram_emergency(message, token, chat_id):
     heading = "⚠️ Аварійний режим\n\n"
     if text.startswith(heading):
         text = "⚠️ <b>Аварійний режим</b>\n\n" + text[len(heading):]
-    send_telegram(text, token, chat_id, parse_mode="HTML")
+    return send_telegram(text, token, chat_id, parse_mode="HTML")
 
 
 def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
@@ -1073,6 +1033,10 @@ def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
 
     print("Аварійний режим:", emergency)
 
+    pending = state.get("_delivery_pending", {})
+    if sender and "emergency" in pending and pending["emergency"]["version"] != emergency:
+        pending.pop("emergency")
+        persist()
     if previous == emergency:
         return
 
@@ -1085,7 +1049,8 @@ def check_emergency(operator, state, sender, persist, group=DEFAULT_GROUP):
 
     message = create_emergency_message(emergency)
 
-    if publish(message, sender):
+    if publish(message, sender, policy=getattr(persist, "policy", None),
+               history=state, event="emergency", version=emergency):
         state["_emergency"] = emergency
         persist()
 
@@ -1121,7 +1086,7 @@ def valid_lapka_updated(updated, now):
         return False
 
 
-def send_monitor_watchdog(message, group=DEFAULT_GROUP):
+def send_monitor_watchdog(message, group=DEFAULT_GROUP, *, policy=None, event=None, version=None):
     # Якщо задані окремі секрети адміністратора, попередження йде приватно.
     # Не використовуємо виробничий CHANNEL як запасну адресу.
     token = os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip()
@@ -1134,17 +1099,29 @@ def send_monitor_watchdog(message, group=DEFAULT_GROUP):
         return False
     if group != DEFAULT_GROUP:
         message = f"Група {group}\n\n{message}"
+    def send():
+        post("tg", f"https://api.telegram.org/bot{token}/sendMessage",
+             json={"chat_id": chat_id, "text": message}, timeout=15, allow_redirects=False)
+        return Result.SENT_TEXT
+
     try:
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": message},
-            timeout=15, allow_redirects=False
-        )
-        return response.status_code == 200 and telegram_confirmed(response.json())
+        if policy:
+            policy.run(policy.root, event, version, send)
+        else:
+            send()
+        return True
+    except DeliveryError as error:
+        print(f"Службовий Telegram: {error}")
+        return False
     except Exception as error:
-        # Не виводити URL або токен зі службового винятку.
         print(f"Службовий Telegram: {type(error).__name__}")
         return False
+
+
+def pending_alert_due(state, event, previous, now):
+    entry = state.get("_delivery_pending", {}).get(event)
+    return (entry is not None and entry["version"] == previous.get("since")
+            and entry["attempts"] == 1 and entry["next"] <= now.timestamp())
 
 
 def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT_GROUP):
@@ -1156,13 +1133,19 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT
         or any(s.get("status") in ("unknown", "stale") for s in statuses.values())
     )
     previous = state.get("_monitor_watchdog", {})
+    obsolete = "admin:monitor-recovery" if unavailable else "admin:monitor"
+    if state.get("_delivery_pending", {}).pop(obsolete, None):
+        persist()
     if not unavailable:
         if previous.get("last_alert_at"):
             message = "✅ Контроль монітора | Свіжий стан знову доступний."
             print(message)
-            if not send_monitor_watchdog(message, group):
+            if not send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
+                                        event="admin:monitor-recovery", version=previous.get("since")):
                 print("Відновлення: службовий Telegram недоступний або не налаштований")
                 # Залишаємо запис, щоб повторити повідомлення після відновлення Telegram.
+                if "admin:monitor-recovery" in state.get("_delivery_pending", {}):
+                    return True
                 if previous.get("reported_via") == "telegram":
                     return False
         if previous:
@@ -1187,7 +1170,8 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT
 
     duration = elapsed(previous["since"])
     last_alert = elapsed(previous.get("last_alert_at"))
-    if duration < MONITOR_ALERT_SECONDS or (last_alert is not None and last_alert < 60 * 60):
+    if duration < MONITOR_ALERT_SECONDS or (last_alert is not None and last_alert < 60 * 60
+            and not pending_alert_due(state, "admin:monitor", previous, now)):
         return False
 
     message = (
@@ -1196,7 +1180,8 @@ def monitor_watchdog(state, now, heartbeat_age, statuses, persist, group=DEFAULT
         "Непідтверджені графіки заблоковано."
     )
     print(message)
-    delivered = send_monitor_watchdog(message, group)
+    delivered = send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
+                                        event="admin:monitor", version=previous.get("since"))
     previous["last_alert_at"] = now.isoformat()
     previous["reported_via"] = "telegram" if delivered else "github"
     state["_monitor_watchdog"] = previous
@@ -1225,6 +1210,9 @@ def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
         except (ValueError, TypeError, OverflowError):
             return None
 
+    obsolete = "admin:lapka-recovery" if error is not None else "admin:lapka"
+    if state.get("_delivery_pending", {}).pop(obsolete, None):
+        persist()
     # A successful check ends this outage. A recovery notice is necessary
     # only when an alert was attempted (Telegram or GitHub fallback).
     if error is None:
@@ -1242,13 +1230,15 @@ def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
             state[key] = previous
             persist()
         last_attempt = elapsed(previous.get("last_recovery_attempt_at"))
-        if last_attempt is not None and last_attempt < LAPKA_RECOVERY_RETRY_SECONDS:
+        if (last_attempt is not None and last_attempt < LAPKA_RECOVERY_RETRY_SECONDS
+                and not pending_alert_due(state, "admin:lapka-recovery", previous, now)):
             print("Лапка | Відновлено; службове повідомлення очікує повторної спроби")
             return False
 
         message = "✅ Лапка Світла | Роботу відновлено. Дані знову проходять перевірку."
         print(message)
-        delivered = send_monitor_watchdog(message, group)
+        delivered = send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
+                                        event="admin:lapka-recovery", version=previous.get("since"))
         if delivered:
             state.pop(key, None)
         else:
@@ -1276,7 +1266,8 @@ def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
     if duration < LAPKA_ALERT_SECONDS:
         print("Лапка | Очікування 10 хв перед службовим сповіщенням")
         return False
-    if last_alert is not None and last_alert < LAPKA_REPEAT_SECONDS:
+    if (last_alert is not None and last_alert < LAPKA_REPEAT_SECONDS
+            and not pending_alert_due(state, "admin:lapka", previous, now)):
         print("Лапка | Повторне сповіщення не потрібне")
         return False
 
@@ -1288,7 +1279,8 @@ def lapka_watchdog(state, now, error, persist, group=DEFAULT_GROUP):
         "Нагадування заблоковані, якщо аварійний статус невідомий."
     )
     print(message)
-    delivered = send_monitor_watchdog(message, group)
+    delivered = send_monitor_watchdog(message, group, policy=getattr(persist, "policy", None),
+                                        event="admin:lapka", version=previous.get("since"))
     previous["last_alert_at"] = now.isoformat()
     previous["reported_via"] = "telegram" if delivered else "github"
     state[key] = previous
@@ -1444,7 +1436,7 @@ def main():
         delivery = []
         publish(message, None if dry_run else sender, on_result=delivery.append)
         if not dry_run:
-            if not delivery or delivery[0] is not True:
+            if not delivery or delivery[0] != Result.SENT_PHOTO:
                 raise SystemExit("Тест: подвійне зображення не підтверджено; перевір резервний текст")
             print("Тест: подвійне зображення підтверджено")
         return
@@ -1536,6 +1528,18 @@ def main():
         def persist():
             if not dry_run:
                 save_state(state, state_path)
+
+        if not dry_run:
+            peer = group_state_file("5.1" if group == DEFAULT_GROUP else DEFAULT_GROUP)
+            try:
+                limit = load_state(peer).get("_delivery_limits", {}).get("telegram", 0)
+            except (OSError, ValueError, AttributeError):
+                print("Не вдалося перевірити спільний ліміт Telegram")
+                limit = 0
+            persist.policy = Policy(state, persist, lambda: datetime.now(KYIV).timestamp(), limit,
+                                    os.environ.get("MONITOR_ALERT_BOT_TOKEN", "").strip() == token)
+            persist.policy.prune(state)
+            persist.policy.prune(state.get("_viber", {}))
 
         if mode == "normal" and not dry_run:
             if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist, group):
@@ -1698,11 +1702,14 @@ def main():
                 if test_mode and group != DEFAULT_GROUP:
                     message = "🧪 " + test_label + "\n\n" + message
                 delivery = []
-                if publish(message, schedule_sender, on_result=delivery.append):
+                if publish(message, schedule_sender, on_result=delivery.append,
+                           policy=getattr(persist, "policy", None), history=history,
+                           event=f"schedule:{key}", version=slots,
+                           until=datetime.combine(date + timedelta(days=1), datetime.min.time(), KYIV).timestamp()):
                     history[key] = slots
                     if not test_mode:
                         # A successful text fallback does not count as a dual image.
-                        confirmed_dual = dual_preview if delivery and delivery[0] is True else None
+                        confirmed_dual = dual_preview if delivery and delivery[0] == Result.SENT_PHOTO else None
                         if dual_preview is not None:
                             if confirmed_dual is not None:
                                 print("Подвійне зображення підтверджено")

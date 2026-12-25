@@ -13,9 +13,11 @@ import bot
 
 
 class Clock(datetime):
+    offset = 0
+
     @classmethod
     def now(cls, tz=None):
-        return cls(2026, 12, 25, 10, 20, tzinfo=tz)
+        return cls(2026, 12, 25, 10, 20, tzinfo=tz) + bot.timedelta(seconds=cls.offset)
 
 
 DAY = "2026-12-25"
@@ -66,7 +68,8 @@ class ResilienceTests(unittest.TestCase):
             patch("bot.get_data", return_value={}),
             patch("bot.validate_lapka_data", return_value=({}, {"hasEmergency": event == "emergency"}, {})),
             patch("official_source.get_official_monitor", return_value=monitor),
-            patch("bot.load_state", side_effect=lambda path: json.loads(json.dumps(state))),
+            patch("bot.load_state", side_effect=lambda path: json.loads(json.dumps(
+                state if path == bot.group_state_file(group) else getattr(self, "peer", {})))),
             patch("bot.save_state", side_effect=save),
             patch("bot.create_schedule_image", return_value=b"mock"),
             patch("requests.sessions.Session.request", side_effect=request),
@@ -94,13 +97,17 @@ class ResilienceTests(unittest.TestCase):
             code, calls = self.cycle(group, state, env, bad, failure)
             self.assertEqual(code, 1)
             self.assertEqual(calls.count(good), 2 if attempt == 0 else 0)
-            self.assertEqual(calls.count(bad), 0 if disabled else 2)
+            blocked = failure in (401, 403, 429) or (bad == "vb" and failure == {"ok": False, "status": 2})
+            unknown = failure != 400 and failure != {"ok": False, "status": 2}
+            expected = 0 if disabled or (attempt and unknown and failure not in (401, 403)) else 1 if blocked else 2
+            self.assertEqual(calls.count(bad), expected)
             histories = {"tg": state, "vb": state.get("_viber", {})}
             self.assertTrue(histories[good]["_emergency"])
             self.assertIn(DAY, histories[good]["_schedule_publications"])
             self.assertNotIn(DAY, histories[bad])
             self.assertNotIn("_emergency", histories[bad])
-        self.assertEqual(self.cycle(group, state, ENV), (0, [bad, bad]))
+        with patch.object(Clock, "offset", 601):
+            self.assertEqual(self.cycle(group, state, ENV), (0, [bad, bad]))
         self.assertEqual(self.cycle(group, state, ENV), (0, []))
 
     def test_configuration(self):
@@ -155,7 +162,7 @@ class ResilienceTests(unittest.TestCase):
                         self.assertEqual(self.cycle(*args), (1, ["tg", "vb"]))
                         self.assertEqual(key in state, bad != "tg")
                         self.assertEqual(key in state["_viber"], bad != "vb")
-                        self.assertEqual(self.cycle(*args), (1, [bad]))
+                        self.assertEqual(self.cycle(*args), (1, []))
 
     def test_watchdog(self):
         for group in bot.SUPPORTED_GROUPS:
@@ -164,6 +171,26 @@ class ResilienceTests(unittest.TestCase):
                 result = self.cycle(group, state, ENV, "admin", failure, "admin")
                 self.assertEqual(result, (1, ["admin", "tg", "vb"]))
                 self.assertEqual(state["_monitor_watchdog"]["reported_via"], "github")
+
+    def test_shared_telegram_cooldown(self):
+        for first, second in (("3.1", "5.1"), ("5.1", "3.1")):
+            self.peer = {}
+            self.cycle(first, self.peer, ENV, "tg", 429)
+            state = {}
+            self.assertEqual(self.cycle(second, state, ENV), (1, ["vb", "vb"]))
+            with patch.object(Clock, "offset", 61):
+                self.assertEqual(self.cycle(second, state, ENV), (0, ["tg", "tg"]))
+
+    def test_unknown_windows(self):
+        state = {}
+        args = ("3.1", state, ENV, "tg", requests.ReadTimeout())
+        self.cycle(*args)
+        for elapsed, expected in ((299, []), (300, ["tg"]), (599, []), (600, ["tg"]), (1500, [])):
+            with patch.object(Clock, "offset", elapsed):
+                self.assertEqual(self.cycle(*args), (1, expected))
+        self.assertNotIn(DAY, state)
+        self.assertNotIn("_emergency", state)
+        self.assertTrue(all(entry["attempts"] == 2 for entry in state["_delivery_pending"].values()))
 
     def test_group_guard(self):
         code, calls = self.cycle("5.1", {}, dict(ENV, GROUP_5_1_ENABLED="false"))
@@ -185,11 +212,12 @@ class ResilienceTests(unittest.TestCase):
                     redirect_stdout(StringIO()),
                 ):
                     args = ("message", "mock", "id", [1] * 48)
-                    confirmed = (bot.send_viber_photo(*args, "images") if viber
-                                 else bot.send_telegram_photo(*args))
-                    self.assertIs(confirmed, False)
-                    self.assertEqual(post.call_count, 2)
-                    self.assertEqual(post.call_args.kwargs["json"]["text"], "message")
+                    with self.assertRaisesRegex(bot.DeliveryError, "UNKNOWN"):
+                        if viber:
+                            bot.send_viber_photo(*args, "images")
+                        else:
+                            bot.send_telegram_photo(*args)
+                    self.assertEqual(post.call_count, 1)
 
     def test_test_destination_guards(self):
         for mode, changes in (
