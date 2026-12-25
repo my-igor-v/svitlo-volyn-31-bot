@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import get_context
 from time import monotonic
 
-from delivery import DeliveryError, Result
+from delivery import DeliveryError, Result, valid_until
 
 PLATFORM_SECONDS = 60
 
@@ -22,7 +22,8 @@ def _serve(pipe):
                 return
             if job is None:
                 return
-            function, args, kwargs = job
+            function, args, kwargs, expiry = job
+            valid_until.set(expiry)
             try:
                 result = function(*args, **kwargs)
             except DeliveryError as error:
@@ -61,7 +62,7 @@ class Worker:
                 raise DeliveryError("worker startup failed", Result.DEFERRED) from None
             self.ready = True
         try:
-            self.pipe.send((function, args, kwargs))
+            self.pipe.send((function, args, kwargs, valid_until.get()))
             if not self.pipe.poll(max(0, self.deadline - monotonic())):
                 raise TimeoutError
             reply = self.pipe.recv()

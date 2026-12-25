@@ -100,7 +100,7 @@ def parse_health(payload, now, group=DEFAULT_GROUP):
             statuses[date] = {
                 "status": status,
                 "previously_available": previous,
-                "age_seconds": round(age),
+                "age_seconds": age,  # Preserve precision for the pre-delivery freshness check.
             }
             print(f"Монітор {date}: {status}; вік перевірки {round(age)} сек")
         except (ValueError, TypeError, OverflowError) as error:

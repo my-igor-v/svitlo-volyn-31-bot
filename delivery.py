@@ -1,4 +1,6 @@
 """Delivery policy for a single sequential group run."""
+from collections import Counter
+from contextvars import ContextVar
 from enum import StrEnum
 from time import monotonic, sleep, time
 from email.utils import parsedate_to_datetime
@@ -49,7 +51,14 @@ def retry_seconds(data, headers):
     return wait or 60
 
 
+# Also checked in the worker after image generation/upload and before fallback.
+valid_until = ContextVar("valid_until", default=None)
+
+
 def post(platform, url, **kwargs):
+    expires = valid_until.get()
+    if expires is not None and time() > expires:
+        raise DeliveryError("source expired before POST", Result.DEFERRED)
     try:
         response = requests.post(url, **kwargs)
     except (requests.ConnectTimeout, socket.gaierror) as exc:
@@ -98,6 +107,8 @@ class Policy:
         self.retries = {}
         self.blocked = set()
         self.deadline = None
+        self.results = Counter()
+        self.source_expiry = {}
 
     def prune(self, history):
         now = self.clock()
@@ -116,6 +127,25 @@ class Policy:
             self.persist()
 
     def run(self, history, event, version, send, *, until=None):
+        kind, _, key = event.partition(":")
+        expiry = self.source_expiry.get(kind)
+        if kind in ("start", "restore"):
+            expiry = self.source_expiry.get(key[:10], expiry)
+            if key.endswith("T00:00"):
+                expiry = self.source_expiry.get("midnight", expiry)
+        token = valid_until.set(expiry)
+        try:
+            result = self._run(history, event, version, send, until=until)
+        except DeliveryError as error:
+            self.results[error.result] += 1
+            raise
+        else:
+            self.results[result] += 1
+            return result
+        finally:
+            valid_until.reset(token)
+
+    def _run(self, history, event, version, send, *, until=None):
         kind = event.split(":")[0]
         admin = kind == "admin"
         channel = "telegram" if history is self.root else "viber"
@@ -139,6 +169,8 @@ class Policy:
             raise DeliveryError(f"{event} blocked or rate limited", Result.DEFERRED)
 
         for attempt in range(2):
+            if valid_until.get() is not None and self.clock() > valid_until.get():
+                raise DeliveryError(f"{event} source expired", Result.DEFERRED)
             if self.deadline is not None and monotonic() >= self.deadline:
                 raise DeliveryError(f"{event} budget exhausted", Result.DEFERRED)
             if until is not None and self.clock() >= until:

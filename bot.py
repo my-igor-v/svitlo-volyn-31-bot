@@ -8,7 +8,7 @@ import os
 import json
 from html import escape
 from urllib.parse import urlencode
-from time import perf_counter
+from time import monotonic, perf_counter
 from math import ceil
 
 from datetime import datetime, timedelta
@@ -221,7 +221,7 @@ def save_lapka_snapshot(api_key, path):
           "помилка API" if "error" in snapshot else "отримано")
 
 
-def read_lapka_snapshot(path):
+def read_lapka_snapshot(path, *, timing=None):
     try:
         snapshot = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 1:
@@ -229,7 +229,7 @@ def read_lapka_snapshot(path):
         fetched_at = datetime.fromisoformat(snapshot["fetched_at"])
         if fetched_at.tzinfo is None:
             raise ValueError("timezone")
-        age = (datetime.now(KYIV) - fetched_at).total_seconds()
+        age = datetime.now(KYIV).timestamp() - fetched_at.timestamp()
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         raise RuntimeError("Спільний знімок Лапки відсутній або пошкоджений") from None
     if not 0 <= age <= LAPKA_SNAPSHOT_MAX_AGE_SECONDS:
@@ -243,10 +243,12 @@ def read_lapka_snapshot(path):
         raise RuntimeError(error)
     if not isinstance(snapshot.get("data"), dict):
         raise RuntimeError("Спільний знімок Лапки не містить даних")
+    if timing is not None:
+        timing["expires"] = fetched_at.timestamp() + LAPKA_SNAPSHOT_MAX_AGE_SECONDS
     return snapshot["data"]
 
 
-def get_data(api_key, group=DEFAULT_GROUP):
+def get_data(api_key, group=DEFAULT_GROUP, *, timing=None):
     if group not in SUPPORTED_GROUPS:
         raise ValueError("Невідома група")
     snapshot_path = os.environ.get("LAPKA_SNAPSHOT_FILE")
@@ -255,7 +257,7 @@ def get_data(api_key, group=DEFAULT_GROUP):
         # підставою для додаткового запиту або переходу на старий API.
         if not snapshot_path:
             raise RuntimeError("Не задано шлях до спільного знімка Лапки")
-        data = read_lapka_snapshot(snapshot_path)
+        data = read_lapka_snapshot(snapshot_path, timing=timing)
     else:
         # Самостійний локальний запуск отримує регіональні дані один раз.
         data = fetch_lapka_region(api_key)
@@ -1326,7 +1328,29 @@ def production_destinations(group, errors):
     return chat_id, token, sender
 
 
+GROUP_SECONDS = 120
+FINALIZE_SECONDS = 15
+NEXT_GROUP_SECONDS = 60
+
+
+def delivery_deadline(started, budget, snapshot_remaining=None):
+    deadline = started + min(GROUP_SECONDS, budget) - FINALIZE_SECONDS
+    if snapshot_remaining is not None:
+        # If the snapshot was already old at startup, still allow a short
+        # independent official delivery window; never extend snapshot validity.
+        deadline = min(deadline, monotonic() + max(15, snapshot_remaining - NEXT_GROUP_SECONDS))
+    return deadline
+
+
 def main():
+    started = monotonic()
+    try:
+        return run_group(started)
+    finally:
+        print(f"Час виконання: {monotonic() - started:.2f} с", flush=True)
+
+
+def run_group(started):
     api_key = os.environ.get("LAPKA_API_KEY")
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 
@@ -1450,6 +1474,7 @@ def main():
         return
 
     state = {} if mode == "check" else load_state(state_path)
+    timing = {}
     queue, operator = {}, {}
     lapka_error = None
     updated = "невідомо"
@@ -1461,7 +1486,7 @@ def main():
         now = datetime.now(KYIV)
     else:
         try:
-            data = get_data(api_key, group)
+            data = get_data(api_key, group, timing=timing)
             # Одна дата для валідації Лапки та подальшого вибору графіків.
             now = datetime.now(KYIV)
             region, operator, queue = validate_lapka_data(data, now, group)
@@ -1486,10 +1511,34 @@ def main():
     except (requests.RequestException, ValueError, RuntimeError, TypeError) as error:
         print("Стан офіційного монітора невідомий:", type(error).__name__, str(error))
         official = {}
+    lapka_expiry = timing.get("expires")
+    current = datetime.now(KYIV).timestamp()
+    if lapka_expiry is not None and current > lapka_expiry:
+        queue, operator = {}, {}
+        lapka_error = "Спільний знімок Лапки застарів під час перевірки джерел"
+        print(lapka_error)
+        lapka_expiry = None
+    remaining = None
+    if lapka_expiry is not None and group == DEFAULT_GROUP and os.getenv("LAPKA_NEXT_GROUP") == "1":
+        remaining = lapka_expiry - current
+        print(f"Лапка | До завершення актуальності {remaining:.1f} с")
+    budget = min(GROUP_SECONDS, int(os.getenv("GROUP_BUDGET_SECONDS", GROUP_SECONDS)))
+    deadline = delivery_deadline(started, budget, remaining)
+    print(f"Бюджет черги {budget} с, до завершення доставок {max(0, deadline-monotonic()):.1f} с")
     if heartbeat_age is not None:
         print(f"Монітор: вік останньої перевірки {round(heartbeat_age)} сек")
     if heartbeat_age is None or heartbeat_age > MAX_AGE_SECONDS:
         print("ПОПЕРЕДЖЕННЯ: немає свіжого стану монітора; непідтверджені графіки заблоковано")
+
+    # Recheck both monitor timestamps after the network request. Source selection
+    # still uses the same health response for both dates.
+    official_expiry = {}
+    for date_key, status in monitor_status.items():
+        if heartbeat_age is not None and "age_seconds" in status:
+            expiry = now.timestamp() + MAX_AGE_SECONDS - max(heartbeat_age, status["age_seconds"])
+            official_expiry[date_key] = expiry
+            if current > expiry:
+                status["status"] = "stale"
 
     if mode == "check":
         # Не торкаємося історії, каналів або службових сповіщень.
@@ -1594,7 +1643,10 @@ def main():
         schedules.append((day, date, key, chosen, slots, display_updated))
 
     def process_channel(name, history, sender, persist, dispatch):
-        if not test_mode:
+        policy = getattr(persist, "policy", None)
+        if policy:
+            policy.source_expiry.update(emergency=lapka_expiry, start=lapka_expiry, restore=lapka_expiry)
+        if not test_mode and (lapka_expiry is None or datetime.now(KYIV).timestamp() <= lapka_expiry):
             print(f"\nАварійний режим: {name}")
             try:
                 emergency_sender = sender
@@ -1702,6 +1754,13 @@ def main():
                         )
                 if test_mode and group != DEFAULT_GROUP:
                     message = "🧪 " + test_label + "\n\n" + message
+                if policy:
+                    expiries = [official_expiry.get(key)]
+                    if chosen["source"] == "lapka":
+                        expiries.append(lapka_expiry)
+                    if preview is not None:
+                        expiries.append(official_expiry.get(tomorrow_key))
+                    policy.source_expiry["schedule"] = min((x for x in expiries if x is not None), default=None)
                 delivery = []
                 if publish(message, schedule_sender, on_result=delivery.append,
                            policy=getattr(persist, "policy", None), history=history,
@@ -1727,14 +1786,26 @@ def main():
 
         if mode == "normal" and not test_mode:
             print("\n=== Нагадування ===")
-            if operator.get("hasEmergency") is not False:
+            if lapka_expiry is not None and datetime.now(KYIV).timestamp() > lapka_expiry:
+                print("Нагадування пропущено: знімок Лапки застарів")
+            elif operator.get("hasEmergency") is not False:
                 print("Нагадування пропущено: аварійний режим або його статус невідомий")
             elif not reminder_schedules:
                 print("Нагадування пропущено: офіційний графік не підтверджено")
             else:
                 print(f"Канал: {name}")
+                checked = datetime.now(KYIV).timestamp()
+                fresh = {k: v for k, v in reminder_schedules.items() if checked <= official_expiry.get(k, checked)}
+                if policy:
+                    for date_key in fresh:
+                        expiry = official_expiry.get(date_key)
+                        if expiry is not None:
+                            policy.source_expiry[date_key] = min(expiry, lapka_expiry or expiry)
+                    dates = [policy.source_expiry[k] for k in fresh if k in policy.source_expiry]
+                    if dates:
+                        policy.source_expiry["midnight"] = min(dates)
                 try:
-                    check_reminders(reminder_schedules, history, sender, persist)
+                    check_reminders(fresh, history, sender, persist)
                 except (RuntimeError, ValueError) as error:
                     errors.append(f"{name}: нагадування: {error}")
 
@@ -1748,7 +1819,7 @@ def main():
                     )
                 try:
                     check_restore_reminders(
-                        reminder_schedules, history, restore_sender, persist,
+                        fresh, history, restore_sender, persist,
                         telegram_html=html
                     )
                 except (RuntimeError, ValueError) as error:
@@ -1764,7 +1835,17 @@ def main():
         telegram = deepcopy({k: v for k, v in state.items() if k != "_viber"})
         viber = deepcopy(state.get("_viber", {}))
 
+        results = {}
+
         def handle(name, dispatch):
+            begin = monotonic()
+            try:
+                deliver(name, dispatch)
+            finally:
+                counts = " ".join(f"{key}={value}" for key, value in results.get(name, {}).items())
+                print(f"{group} | {name} | {monotonic()-begin:.2f} с | {counts or 'без доставок'}", flush=True)
+
+        def deliver(name, dispatch):
             is_tg = name == "Telegram"
             history = telegram if is_tg else viber
 
@@ -1784,7 +1865,10 @@ def main():
                             limit, shared_admin)
             checkpoint.policy = policy
             policy.dispatch = dispatch
-            policy.deadline = getattr(dispatch, "deadline", None)
+            if hasattr(dispatch, "deadline"):
+                dispatch.deadline = min(dispatch.deadline, deadline)
+            policy.deadline = getattr(dispatch, "deadline", deadline)
+            results[name] = policy.results
             if is_tg:
                 if mode == "normal":
                     if monitor_watchdog(history, now, heartbeat_age, monitor_status, checkpoint, group):
@@ -1800,7 +1884,9 @@ def main():
 
         if mode == "normal" and "Telegram" not in names:
             names.append("Telegram")  # Private watchdog may still have its own credentials.
-        if names:
+        if names and monotonic() >= deadline:
+            errors.append("Вичерпано бюджет доставок черги")
+        elif names:
             run_platforms(names, handle)
 
     received = len(schedules)

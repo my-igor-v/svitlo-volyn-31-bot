@@ -45,9 +45,11 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     # Один runner, один запит до Лапки та два незалежні кроки.
-    # Кожна група має ліміт 5 хв, спільний ліміт враховує підготовку.
+    # Внутрішній бюджет черги 120 с, аварійний ліміт кроку 3 хв.
     timeout-minutes: 12
     steps:
+      - name: Start job clock
+        run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -67,7 +69,7 @@ jobs:
         run: python -u bot.py --fetch-lapka "$RUNNER_TEMP/lapka-region.json"
       - name: Check electricity schedules | 3.1
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && inputs.group != '5.1' }}
-        timeout-minutes: 5
+        timeout-minutes: 3
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
@@ -84,11 +86,12 @@ jobs:
           VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
           VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
           GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
+          RUN_GROUP: ${{ inputs.group }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
-        run: python -u bot.py --group 3.1 --mode "$RUN_MODE"
+        run: bash .github/run-group.sh 3.1
       - name: Check electricity schedules | 5.1
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (inputs.group == '5.1' || ((inputs.group == 'auto' || inputs.group == '') && (inputs.mode == 'normal' || inputs.mode == '') && vars.GROUP_5_1_ENABLED == 'true')) }}
-        timeout-minutes: 5
+        timeout-minutes: 3
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           LAPKA_API_KEY: ${{ secrets.LAPKA_API_KEY }}
@@ -106,8 +109,9 @@ jobs:
           VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
           GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
-        run: python -u bot.py --group 5.1 --mode "$RUN_MODE"
+        run: bash .github/run-group.sh 5.1
       - name: Save publication history
+        timeout-minutes: 2
         if: ${{ always() && !startsWith(inputs.mode, 'test-') && inputs.mode != 'check' && steps.dependencies.outcome == 'success' }}
         run: |
           for file in state.json state_5_1.json; do
